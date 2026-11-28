@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.log
+
+patent_application_draft*.docx
+patent_application_draft*.pdf

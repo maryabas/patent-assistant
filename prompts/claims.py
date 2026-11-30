@@ -1,13 +1,25 @@
-CLAIMS_PROMPT = """На основе формулы Маркуша и списка конкретных соединений:
-Формула Маркуша:
+CLAIMS_PROMPT = """Draft only claims supported by the supplied material, in English.
+Do not claim therapeutic efficacy, a treatment, compositions, or additional forms
+unless the supplied material expressly supports them. Omit unsupported subject matter.
+The formula below is proposed and needs expert review. Do not expand it.
+
+Proposed formula:
 {markush_info}
 
-Соединения серии:
+Source compounds:
 {compounds_data}
 
-Сформируй раздел «ФОРМУЛА ИЗОБРЕТЕНИЯ» (CLAIMS) в строгом соответствии с юридическими стандартами патентного права:
-1. Пункт 1 (Независимый пункт на вещество): Описание базовой химической структуры согласно формуле Маркуша, включая все радикалы (R1, R2...), а также фармацевтически приемлемые соли, оптические изомеры и сольваты.
-2. Зависимые пункты на частные формы радикалов: Сужение значений заместителей до предпочтительных групп.
-3. Пункт на конкретные химические соединения: Перечисление всех синтезированных соединений по их последовательным патентным номерам (Соединение 1, Соединение 2 ... Соединение N) и их химическим названиям.
-4. Пункт на фармацевтическую композицию: Композиция, обладающая биологической активностью, содержащая терапевтически эффективное количество соединения по любому из пп. 1–N и фармацевтически приемлемый носитель/эксципиент.
-5. Пункт на применение / способ лечения: Применение соединения по любому из пп. 1–N для приготовления лекарственного средства против заболеваний, опосредованных исследуемой биологической мишенью."""
+Return a JSON object with this structure:
+{{
+  "claims": [
+    {{"id": "independent", "depends_on": [], "text": "Supported claim text"}},
+    {{"id": "dependent", "depends_on": ["independent"],
+      "text": "The compound of [[independent]], wherein ..."}}
+  ]
+}}
+The example gives the schema only. For each claim, use a unique lowercase ID.
+List earlier claim IDs in depends_on, and refer to them only with [[id]] in the
+text. For alternatives write "any one of [[id_one]] or [[id_two]]". Do not
+write numeric claim references, headings, or list numbers. Apply this format
+even when only one claim is supported. If no claim is supported, return an empty
+claims list."""

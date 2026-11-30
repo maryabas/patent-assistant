@@ -1,0 +1,236 @@
+from io import BytesIO
+import re
+from typing import BinaryIO
+
+from docx import Document
+from docx.enum.style import WD_STYLE_TYPE
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Cm, Emu, Pt, RGBColor
+from rdkit import Chem
+from rdkit.Chem import rdDepictor
+from rdkit.Chem.Draw import rdMolDraw2D
+
+from patent_claims import parse_claims_text
+
+
+ActivityTable = tuple[list[str], list[list[str]]]
+MISSING_DATA_NOTE = "— = no value supplied in the source data."
+
+
+def display_activity_rows(rows: list[list[str]]) -> list[list[str]]:
+    return [[value if value != "" else "—" for value in row] for row in rows]
+
+
+def export_patent_docx(
+    draft_sections: dict[str, str],
+    target: str | BinaryIO,
+    *,
+    activity_table: ActivityTable | None = None,
+    compounds: list[dict] | None = None,
+    title: str = "DRAFT INTERNATIONAL PATENT APPLICATION",
+    markush: dict | None = None,
+) -> None:
+    claim_bodies = parse_claims_text(draft_sections["CLAIMS"]) if "CLAIMS" in draft_sections else []
+    document = Document()
+    document.core_properties.language = "en-US"
+    document.core_properties.title = title
+    section = document.sections[0]
+    section.page_width = Cm(21)
+    section.page_height = Cm(29.7)
+    section.left_margin = Cm(2.5)
+    section.right_margin = section.top_margin = section.bottom_margin = Cm(2)
+    section.header_distance = Cm(0.9)
+    _add_page_number(section)
+    _set_styles(document)
+    document.add_heading(title, level=0)
+
+    for heading, content in draft_sections.items():
+        paragraph = document.add_heading(heading, level=1)
+        if heading == "CLAIMS":
+            paragraph.paragraph_format.page_break_before = True
+            _add_claims(document, claim_bodies)
+            continue
+        if heading == "DETAILED DESCRIPTION" and markush:
+            _add_formula(document, markush)
+        for text in content.split("\n\n"):
+            text = text.strip()
+            if not text:
+                continue
+            if heading == "EXAMPLES" and (
+                re.fullmatch(r"Example \d+ \(Compound \d+\)", text)
+                or text in {"Synthesis Notes with Unverified Compound Links", "Biological Assay Protocols"}
+            ):
+                document.add_heading(text, level=2)
+            else:
+                document.add_paragraph(text)
+        if heading == "EXAMPLES":
+            if activity_table and activity_table[1]:
+                _add_results(document, activity_table)
+            if compounds:
+                _add_structures(document, compounds)
+    document.save(target)
+
+
+def _add_page_number(section):
+    paragraph = section.header.paragraphs[0]
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run = paragraph.add_run()
+    run.font.size = Pt(11)
+    field = OxmlElement("w:fldSimple")
+    field.set(qn("w:instr"), "PAGE")
+    run._r.addnext(field)
+
+
+def _set_styles(document):
+    styles = document.styles
+    normal = styles["Normal"]
+    normal.font.name = "Times New Roman"
+    normal.font.size = Pt(12)
+    normal.paragraph_format.line_spacing = 1.5
+    normal.paragraph_format.space_after = Pt(6)
+    for name, size in (("Title", 16), ("Heading 1", 14), ("Heading 2", 12)):
+        style = styles[name]
+        style.font.name = "Times New Roman"
+        style.font.size = Pt(size)
+        style.font.bold = True
+        style.font.color.rgb = RGBColor(0, 0, 0)
+        style.paragraph_format.keep_with_next = True
+        for border in style.element.xpath("./w:pPr/w:pBdr"):
+            border.getparent().remove(border)
+    for name, size, alignment in (
+        ("Patent Claim", 12, WD_ALIGN_PARAGRAPH.LEFT),
+        ("Patent Figure", 12, WD_ALIGN_PARAGRAPH.CENTER),
+        ("Patent Caption", 10, WD_ALIGN_PARAGRAPH.CENTER),
+        ("Patent Table", 10, WD_ALIGN_PARAGRAPH.LEFT),
+        ("Patent Note", 10, WD_ALIGN_PARAGRAPH.LEFT),
+    ):
+        style = styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+        style.base_style = normal
+        style.font.size = Pt(size)
+        style.paragraph_format.alignment = alignment
+        style.paragraph_format.space_after = Pt(3)
+        if name != "Patent Claim":
+            style.paragraph_format.line_spacing = 1.15
+    styles["Patent Figure"].paragraph_format.keep_with_next = True
+
+
+def _add_claims(document, bodies: list[str]):
+    numbering = document.part.numbering_part.element
+    abstract_id = max((int(node.get(qn("w:abstractNumId"))) for node in numbering.findall(qn("w:abstractNum"))),
+                      default=-1) + 1
+    abstract = OxmlElement("w:abstractNum")
+    abstract.set(qn("w:abstractNumId"), str(abstract_id))
+    level = OxmlElement("w:lvl")
+    level.set(qn("w:ilvl"), "0")
+    for tag, value in (("start", "1"), ("numFmt", "decimal"), ("lvlText", "%1."), ("lvlJc", "left")):
+        child = OxmlElement(f"w:{tag}")
+        child.set(qn("w:val"), value)
+        level.append(child)
+    formatting = OxmlElement("w:pPr")
+    indent = OxmlElement("w:ind")
+    indent.set(qn("w:left"), "420")
+    indent.set(qn("w:hanging"), "420")
+    formatting.append(indent)
+    level.append(formatting)
+    abstract.append(level)
+    first_num = numbering.find(qn("w:num"))
+    if first_num is None:
+        numbering.append(abstract)
+    else:
+        first_num.addprevious(abstract)
+    num_id = numbering.add_num(abstract_id).numId
+    for body in bodies:
+        paragraph = document.add_paragraph(body, style="Patent Claim")
+        num = paragraph._p.get_or_add_pPr().get_or_add_numPr()
+        num.get_or_add_ilvl().val = 0
+        num.get_or_add_numId().val = num_id
+
+
+def _add_results(document, activity_table: ActivityTable):
+    columns, rows = activity_table
+    document.add_heading("Experimental Results", level=2)
+    if any(value == "" for row in rows for value in row):
+        note = document.add_paragraph(MISSING_DATA_NOTE, style="Patent Note")
+        note.paragraph_format.keep_with_next = True
+    table = document.add_table(rows=0, cols=len(columns))
+    table.style = "Table Grid"
+    table.autofit = False
+    section = document.sections[0]
+    width = section.page_width - section.left_margin - section.right_margin
+    ratios = (0.18, 0.11, 0.16, 0.16, 0.19, 0.20) if len(columns) == 6 else [1 / len(columns)] * len(columns)
+    for column, ratio in zip(table.columns, ratios, strict=True):
+        column.width = Emu(round(width * ratio))
+    for index, values in enumerate([columns] + display_activity_rows(rows)):
+        row = table.add_row()
+        properties = row._tr.get_or_add_trPr()
+        properties.append(OxmlElement("w:cantSplit"))
+        if index == 0:
+            properties.append(OxmlElement("w:tblHeader"))
+        for cell, value in zip(row.cells, values, strict=True):
+            if index == 0:
+                shading = OxmlElement("w:shd")
+                shading.set(qn("w:fill"), "F2F2F2")
+                cell._tc.get_or_add_tcPr().append(shading)
+            paragraph = cell.paragraphs[0]
+            paragraph.style = "Patent Table"
+            paragraph.add_run(value).bold = index == 0
+
+
+def _add_structures(document, compounds: list[dict]):
+    document.add_heading("Chemical Structures from the SDF", level=2)
+    for number, compound in enumerate(compounds, start=1):
+        caption = f"Figure {number}. {compound['patent_id']} (source ID {compound['original_id']})"
+        molecule = Chem.MolFromSmiles(compound["smiles"])
+        if molecule is None:
+            document.add_paragraph(f"{caption}. Structure could not be rendered.", style="Patent Caption")
+            continue
+        _add_molecule_picture(document, molecule, caption)
+
+
+def _add_formula(document, report):
+    document.add_heading("Formula (I)", level=2)
+    picture = draw_scaffold(report["core_smiles_with_numbered_attachment_atoms"])
+    _insert_picture(document, picture, "Formula (I). Source scaffold and attachment positions.")
+    covered, total = report["source_coverage"]
+    document.add_paragraph(
+        f"Selected scope: {report['scope']}. Source coverage: {covered} of {total}. "
+        f"{report['scope_rule']}"
+    )
+    if report["scope"] == "expanded":
+        for position, values in report["allowed_groups_per_position"].items():
+            document.add_paragraph(f"{position}: {', '.join(values)}")
+    else:
+        for number, groups in enumerate(report["observed_combinations"], start=1):
+            text = ", ".join(f"{position} = {value}" for position, value in groups.items())
+            document.add_paragraph(f"Observed combination {number}. {text}")
+
+
+def _add_molecule_picture(document, molecule, caption):
+    _insert_picture(document, _molecule_png(molecule), caption)
+
+
+def draw_scaffold(smiles: str) -> bytes:
+    core = Chem.MolFromSmiles(smiles)
+    if core is None:
+        raise ValueError("Проверенный каркас формулы не удалось открыть для рисунка.")
+    for atom in core.GetAtoms():
+        if atom.GetAtomicNum() == 0:
+            atom.SetProp("atomLabel", f"R{atom.GetAtomMapNum()}")
+    return _molecule_png(core)
+
+
+def _molecule_png(molecule) -> bytes:
+    rdDepictor.Compute2DCoords(molecule)
+    drawer = rdMolDraw2D.MolDraw2DCairo(760, 270)
+    drawer.drawOptions().useBWAtomPalette()
+    drawer.DrawMolecule(molecule)
+    drawer.FinishDrawing()
+    return drawer.GetDrawingText()
+
+
+def _insert_picture(document, image_bytes, caption):
+    picture = document.add_paragraph(style="Patent Figure")
+    picture.add_run().add_picture(BytesIO(image_bytes), width=Cm(12))
+    document.add_paragraph(caption, style="Patent Caption")

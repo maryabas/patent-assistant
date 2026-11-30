@@ -2,6 +2,7 @@ import codecs
 import csv
 import io
 import re
+import unicodedata
 from zipfile import BadZipFile
 
 import pandas as pd
@@ -14,8 +15,10 @@ from rdkit import Chem
 from rdkit.Chem import Descriptors
 
 
-COMPOUND_ID_HEADERS = (
+EXPLICIT_ID_HEADERS = (
     "compound id",
+    "compound no",
+    "compound number",
     "source id",
     "идентификатор соединения",
     "код соединения",
@@ -26,6 +29,8 @@ COMPOUND_ID_HEADERS = (
     "идентификатор образца",
     "код образца",
     "sample id",
+)
+COMPOUND_ID_HEADERS = EXPLICIT_ID_HEADERS + (
     "cmpd",
     "id",
     "code",
@@ -40,6 +45,11 @@ COMPOUND_ID_HEADERS = (
 )
 
 
+def normalize_label(label: str) -> str:
+    text = unicodedata.normalize("NFKC", label.replace("№", "номер")).casefold()
+    return " ".join(re.findall(r"\w+", text.replace("_", " ")))
+
+
 class DataParser:
     @staticmethod
     def parse_sdf(file_bytes: bytes) -> list[dict]:
@@ -49,9 +59,17 @@ class DataParser:
         for index, molecule in enumerate(supplier, start=1):
             if molecule is None:
                 continue
+            property_names = {normalize_label(name): name for name in molecule.GetPropNames()}
+            source_id = ""
+            for alias in EXPLICIT_ID_HEADERS:
+                property_name = property_names.get(normalize_label(alias))
+                if property_name:
+                    source_id = molecule.GetProp(property_name).strip()
+                    if source_id:
+                        break
             name = molecule.GetProp("_Name").strip() if molecule.HasProp("_Name") else ""
             compounds.append({
-                "source_id": name or f"Mol_{index}",
+                "source_id": source_id or name or f"Mol_{index}",
                 "smiles": Chem.MolToSmiles(molecule),
                 "formula": Chem.rdMolDescriptors.CalcMolFormula(molecule),
                 "mw": round(Descriptors.MolWt(molecule), 2),
@@ -73,14 +91,25 @@ class DataParser:
                     delimiter = ","
             df = pd.read_csv(io.StringIO(text), sep=delimiter, dtype=str, keep_default_na=False)
         else:
-            df = pd.read_excel(io.BytesIO(file_bytes), dtype=str, keep_default_na=False)
+            with pd.ExcelFile(io.BytesIO(file_bytes)) as excel:
+                preview = excel.parse(header=None, nrows=20, dtype=str, keep_default_na=False)
+                explicit_headers = {normalize_label(name) for name in EXPLICIT_ID_HEADERS}
+                header_row = next(
+                    (index for index, row in enumerate(preview.itertuples(index=False, name=None))
+                     if any(normalize_label(str(cell)) in explicit_headers for cell in row)),
+                    0,
+                )
+                df = excel.parse(header=header_row, dtype=str, keep_default_na=False)
 
-        df.columns = [str(column).strip().casefold() for column in df.columns]
+        if not len(df.columns):
+            return []
+        df.columns = [str(column).strip() for column in df.columns]
         normalized = {
-            re.sub(r"[_\s-]+", " ", column): column for column in df.columns
+            normalize_label(column): column for column in df.columns
         }
         id_column = next(
-            (normalized[alias] for alias in COMPOUND_ID_HEADERS if alias in normalized),
+            (normalized[key] for alias in COMPOUND_ID_HEADERS
+             if (key := normalize_label(alias)) in normalized),
             df.columns[0],
         )
 

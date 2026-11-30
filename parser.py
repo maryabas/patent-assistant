@@ -78,6 +78,26 @@ class DataParser:
         return compounds
 
     @staticmethod
+    def activity_records(structures: list[dict]) -> list[dict]:
+        from patent_data import parse_assay_label
+
+        records = []
+        for compound in structures:
+            record = {"source_id": str(compound["source_id"])}
+            for key, value in compound.get("properties", {}).items():
+                if "category" in normalize_label(key) or not str(value).strip():
+                    continue
+                label = re.sub(
+                    r"(?i)MDA[ _-]*MB[ _-]*436", "MDA-MB-436", str(key).replace("_", " "),
+                )
+                spec = parse_assay_label(label)
+                if spec.parameter:
+                    record[f"{spec.target} {spec.parameter} {spec.unit}".strip()] = str(value)
+            if len(record) > 1:
+                records.append(record)
+        return records
+
+    @staticmethod
     def parse_tabular(file_bytes: bytes, filename: str) -> list[dict]:
         if filename.lower().endswith(".csv"):
             text = DataParser.parse_text(file_bytes)

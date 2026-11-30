@@ -1,6 +1,6 @@
 from io import BytesIO
 import re
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
@@ -14,9 +14,11 @@ from rdkit.Chem.Draw import rdMolDraw2D
 
 from patent_claims import parse_claims_text
 
+if TYPE_CHECKING:
+    from patent_data import PatentData
+
 
 ActivityTable = tuple[list[str], list[list[str]]]
-MISSING_DATA_NOTE = "— = no value supplied in the source data."
 
 
 def display_activity_rows(rows: list[list[str]]) -> list[list[str]]:
@@ -28,10 +30,18 @@ def export_patent_docx(
     target: str | BinaryIO,
     *,
     activity_table: ActivityTable | None = None,
-    compounds: list[dict] | None = None,
+    compounds: list | None = None,
     title: str = "DRAFT INTERNATIONAL PATENT APPLICATION",
     markush: dict | None = None,
+    patent_data: "PatentData | None" = None,
 ) -> None:
+    if patent_data is not None:
+        if activity_table is None:
+            activity_table = patent_data.activity_table
+        if compounds is None:
+            compounds = list(patent_data.in_scope())
+        if markush is None:
+            markush = patent_data.markush_evidence
     claim_bodies = parse_claims_text(draft_sections["CLAIMS"]) if "CLAIMS" in draft_sections else []
     document = Document()
     document.core_properties.language = "en-US"
@@ -58,7 +68,9 @@ def export_patent_docx(
             text = text.strip()
             if not text:
                 continue
-            if heading == "EXAMPLES" and (
+            if heading in {"DETAILED DESCRIPTION", "EXAMPLES"} and text == "Biological Activity":
+                document.add_heading(text, level=2)
+            elif heading == "EXAMPLES" and (
                 re.fullmatch(r"Example \d+ \(Compound \d+\)", text)
                 or text in {"Synthesis Notes with Unverified Compound Links", "Biological Assay Protocols"}
             ):
@@ -151,9 +163,6 @@ def _add_claims(document, bodies: list[str]):
 def _add_results(document, activity_table: ActivityTable):
     columns, rows = activity_table
     document.add_heading("Experimental Results", level=2)
-    if any(value == "" for row in rows for value in row):
-        note = document.add_paragraph(MISSING_DATA_NOTE, style="Patent Note")
-        note.paragraph_format.keep_with_next = True
     table = document.add_table(rows=0, cols=len(columns))
     table.style = "Table Grid"
     table.autofit = False
@@ -178,15 +187,16 @@ def _add_results(document, activity_table: ActivityTable):
             paragraph.add_run(value).bold = index == 0
 
 
-def _add_structures(document, compounds: list[dict]):
+def _add_structures(document, compounds: list):
     document.add_heading("Chemical Structures from the SDF", level=2)
     for number, compound in enumerate(compounds, start=1):
-        caption = f"Figure {number}. {compound['patent_id']} (source ID {compound['original_id']})"
-        molecule = Chem.MolFromSmiles(compound["smiles"])
-        if molecule is None:
-            document.add_paragraph(f"{caption}. Structure could not be rendered.", style="Patent Caption")
-            continue
-        _add_molecule_picture(document, molecule, caption)
+        patent_id = compound["patent_id"] if isinstance(compound, dict) else compound.patent_id
+        source_id = compound["original_id"] if isinstance(compound, dict) else compound.source_id
+        smiles = compound["smiles"] if isinstance(compound, dict) else compound.smiles
+        caption = f"Figure {number}. {patent_id} (source ID {source_id})"
+        molecule = Chem.MolFromSmiles(smiles)
+        if molecule is not None:
+            _add_molecule_picture(document, molecule, caption)
 
 
 def _add_formula(document, report):

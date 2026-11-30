@@ -6,14 +6,15 @@ from io import BytesIO
 import pandas as pd
 import streamlit as st
 
-from document_language import english_activity_headers
 from llm_service import YandexQwenService, YandexServiceError
 from parser import DataParser
+from patent_data import build_patent_data, normalized_activity_table
 from patent_docx import display_activity_rows, draw_scaffold
 from patent_draft import SECTION_ORDER, SUMMARY_WORD_LIMIT, start_draft
 from patent_generator import PatentWorkflow
 from patent_pdf import docx_to_pdf
 from patent_markush import analyse_markush
+from patent_validation import build_validation
 
 
 logging.basicConfig(
@@ -24,10 +25,13 @@ logging.basicConfig(
 logger = logging.getLogger("ai_assistant.app")
 
 
-def build_downloads(draft, activity_table, compounds, *, title="DRAFT INTERNATIONAL PATENT APPLICATION", markush=None):
+def build_downloads(draft, activity_table, compounds, *, title="DRAFT INTERNATIONAL PATENT APPLICATION",
+                    markush=None, patent_data=None):
     buffer = BytesIO()
-    PatentWorkflow.export_to_docx(draft, buffer, activity_table=activity_table,
-                                    compounds=compounds, title=title, markush=markush)
+    PatentWorkflow.export_to_docx(
+        draft, buffer, activity_table=activity_table, compounds=compounds,
+        title=title, markush=markush, patent_data=patent_data,
+    )
     word = buffer.getvalue()
     try:
         pdf = docx_to_pdf(word)
@@ -35,6 +39,18 @@ def build_downloads(draft, activity_table, compounds, *, title="DRAFT INTERNATIO
         logger.exception("Ошибка при экспорте в PDF.")
         pdf = None
     return word, pdf
+
+
+def show_validation(report):
+    if report.ok and not report.issues:
+        st.success("Проверка данных: противоречий не найдено.")
+        return
+    if not report.ok:
+        st.error("Проверка данных нашла ошибки. Экспорт заблокирован до их устранения.")
+    else:
+        st.warning("Проверка данных нашла предупреждения.")
+    with st.expander("Проверка согласованности данных", expanded=not report.ok):
+        st.text(report.to_text())
 
 
 def show_downloads(files, filename, label):
@@ -72,7 +88,8 @@ uploads = (sdf_file, tabular_file, synth_file, bio_file)
 input_signature = tuple((file.name, sha256(file.getvalue()).digest()) if file else None for file in uploads)
 if st.session_state.get('input_signature') != input_signature:
     st.session_state['input_signature'] = input_signature
-    for key in ('inputs', 'source_downloads', 'markush_report', 'draft_run', 'run_scope'):
+    for key in ('inputs', 'source_downloads', 'markush_report', 'draft_run', 'run_scope',
+                'patent_data', 'validation'):
         st.session_state.pop(key, None)
 
 if st.button("Проверить файлы"):
@@ -82,12 +99,15 @@ if st.button("Проверить файлы"):
         structures = DataParser.parse_sdf(sdf_file.getvalue())
         if not structures:
             raise ValueError("В SDF не найдено пригодных для чтения структур.")
-        records = DataParser.parse_tabular(tabular_file.getvalue(), tabular_file.name) if tabular_file else []
+        records = (
+            DataParser.parse_tabular(tabular_file.getvalue(), tabular_file.name)
+            if tabular_file else DataParser.activity_records(structures)
+        )
         synthesis = DataParser.parse_note(synth_file.getvalue(), synth_file.name) if synth_file else ""
         biology = DataParser.parse_note(bio_file.getvalue(), bio_file.name) if bio_file else ""
         compounds = PatentWorkflow.unify_compounds(structures, records)
-        columns, rows = PatentWorkflow.build_activity_table(compounds)
-        st.session_state['inputs'] = (compounds, len(records), synthesis, biology, (english_activity_headers(columns), rows))
+        activity = normalized_activity_table(PatentWorkflow.build_activity_table(compounds))
+        st.session_state['inputs'] = (compounds, len(records), synthesis, biology, activity)
     except ValueError as error:
         st.error(f"Чтение и сопоставление: {error}")
     except Exception:
@@ -105,7 +125,10 @@ if tabular_file:
     if not matched:
         st.warning("Совпадений по номеру соединения нет. Проверьте идентификаторы SDF и таблицы.")
 else:
-    st.info(f"Найдено структур: {len(compounds)}. Отдельная таблица результатов не загружена.")
+    source = f" Из SDF извлечено строк с активностью: {table_rows}." if table_rows else ""
+    st.info(f"Найдено структур: {len(compounds)}. Отдельная таблица результатов не загружена.{source}")
+    if table_rows and not matched:
+        st.warning("Активность из SDF не удалось сопоставить со структурами.")
 if any(compound['ambiguous_source_id'] for compound in compounds):
     st.warning("В SDF есть повторяющиеся идентификаторы. Связи для этих записей требуют проверки.")
 if rows:
@@ -155,18 +178,32 @@ if 'markush_report' in st.session_state and st.session_state['markush_report'][0
     variant = st.radio("Вариант для черновика", options, horizontal=True)
     approval_key = 'approve_' + sha256((str(input_signature) + report.core_smarts + variant).encode()).hexdigest()
     approved = st.checkbox("Каркас, R-группы и охват проверены химиком", key=approval_key)
-    scope = report.model_data('narrow' if variant == 'Узкий' else 'expanded')
+    scope_variant = 'narrow' if variant == 'Узкий' else 'expanded'
+    scope = report.model_data(scope_variant)
+    patent_data = build_patent_data(
+        compounds, activity, synthesis, biology,
+        markush_report=report, scope_variant=scope_variant, records_count=table_rows,
+    )
+    validation = build_validation(patent_data)
+    st.session_state['patent_data'] = patent_data
+    st.session_state['validation'] = validation
+    if 'draft_run' not in st.session_state:
+        show_validation(validation)
     previous_scope = st.session_state.get('run_scope')
+    if previous_scope is not None and previous_scope != scope:
+        st.session_state.pop('draft_run', None)
+        for section in SECTION_ORDER:
+            st.session_state.pop(f'draft_edit_{section}', None)
     run = st.session_state.get('draft_run') if previous_scope == scope else None
     label = "Продолжить с места сбоя" if run and not run.complete else "Сформировать патентную заявку"
-    if st.button(label, type="primary", disabled=not approved):
+    if st.button(label, type="primary", disabled=not approved or not validation.ok):
         if tabular_file and not matched:
             st.error("Исправьте сопоставление таблицы с SDF перед генерацией.")
         elif not (synthesis or biology or rows):
             st.error("Для черновика нужна записка с текстом или таблица измерений.")
         else:
             if run is None or run.complete:
-                run = start_draft(compounds, synthesis, biology, scope)
+                run = start_draft(compounds, synthesis, biology, scope, patent_data=patent_data)
                 st.session_state['draft_run'] = run
                 st.session_state['run_scope'] = scope
                 for section in SECTION_ORDER:
@@ -199,13 +236,25 @@ if 'draft_run' in st.session_state:
                     draft[section] = st.text_area(section, value=content, height=360, key=f'draft_edit_{section}')
                 else:
                     st.text(content)
+        patent_data = run.patent_data or st.session_state.get('patent_data')
+        validation = build_validation(patent_data, draft) if patent_data else st.session_state.get('validation')
+        if validation:
+            show_validation(validation)
         try:
+            if validation and not validation.ok:
+                raise ValueError("Исправьте ошибки проверки данных перед скачиванием.")
             if 'SUMMARY' in draft and len(draft['SUMMARY'].split()) > SUMMARY_WORD_LIMIT:
                 raise ValueError("Summary превышает 200 слов. Сократите этот раздел перед скачиванием.")
             title = "DRAFT INTERNATIONAL PATENT APPLICATION" if run.complete else "INCOMPLETE PATENT DRAFT"
-            # The source table is available even if Examples has not yet been generated.
             draft.setdefault('EXAMPLES', '')
-            files = build_downloads(draft, activity, compounds, title=title, markush=st.session_state['run_scope'])
+            export_table = (
+                (run.translated_table or patent_data.activity_table) if patent_data else activity
+            )
+            export_compounds = list(patent_data.in_scope()) if patent_data else compounds
+            files = build_downloads(
+                draft, export_table, export_compounds, title=title,
+                markush=st.session_state['run_scope'], patent_data=patent_data,
+            )
         except ValueError as error:
             st.error(f"Экспорт проекта приостановлен. {error}")
         else:

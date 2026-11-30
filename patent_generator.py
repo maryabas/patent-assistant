@@ -110,6 +110,8 @@ class PatentWorkflow:
         compounds: list[dict] | None = None,
         title: str = "DRAFT INTERNATIONAL PATENT APPLICATION",
         markush: dict | None = None,
+        patent_data=None,
     ) -> None:
         export_patent_docx(draft_sections, filepath, activity_table=activity_table,
-                           compounds=compounds, title=title, markush=markush)
+                           compounds=compounds, title=title, markush=markush,
+                           patent_data=patent_data)

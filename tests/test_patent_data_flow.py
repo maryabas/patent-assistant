@@ -1,0 +1,216 @@
+import json
+import re
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+from docx import Document
+
+from document_language import CYRILLIC
+from parser import DataParser
+from patent_data import (
+    build_patent_data,
+    normalize_activity_columns,
+    remove_unsupported_disclaimers,
+    render_detailed_activity,
+    render_example_activity,
+    render_summary_activity,
+)
+from patent_draft import start_draft
+from patent_generator import PatentWorkflow
+from patent_markush import analyse_markush
+from patent_validation import build_validation
+
+ROOT = Path(__file__).resolve().parents[1]
+SDF = ROOT / "ISM_mols_with_activity (2).sdf"
+XLSX = ROOT / "Insilico_USP1_structures_activities.xlsx"
+HAS_SOURCE_DATA = SDF.exists() and XLSX.exists()
+
+
+class FakeService:
+    def complete(self, system, prompt, max_completion_tokens=1000, task=""):
+        return "Supported structural description of Formula (I)."
+
+    def generate_json(self, system, prompt, max_completion_tokens=1000, task=""):
+        if task == "CLAIMS":
+            return {"claims": [{"id": "independent", "depends_on": [], "text": "A compound of Formula (I)."}]}
+        batch = json.loads(prompt)
+        return {key: re.sub(CYRILLIC, "x", value) for key, value in batch.items()}
+
+
+def _actual_data():
+    structures = DataParser.parse_sdf(SDF.read_bytes())
+    records = DataParser.parse_tabular(XLSX.read_bytes(), XLSX.name)
+    compounds = PatentWorkflow.unify_compounds(structures, records)
+    activity = PatentWorkflow.build_activity_table(compounds)
+    report = analyse_markush(compounds, "")
+    data = build_patent_data(
+        compounds, activity, "", "", markush_report=report, records_count=len(records),
+    )
+    return data, report
+
+
+def _synthetic_data():
+    compounds = [
+        {
+            "patent_id": f"Compound {number}",
+            "original_id": str(number),
+            "smiles": "CCO",
+            "formula": "C2H6O",
+            "mw": 46.07,
+            "ambiguous_source_id": False,
+        }
+        for number in (1, 2, 3)
+    ]
+    activity = (
+        ["Compound", "Source ID", "USP1 IC50 nM", "MDA-MB-436 IC50 nM"],
+        [
+            ["Compound 1", "1", "18.7", "214"],
+            ["Compound 2", "2", "176", ""],
+            ["Compound 3", "3", "", ""],
+        ],
+    )
+    evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
+    return build_patent_data(
+        compounds, activity, "", "", markush_evidence=evidence, records_count=3,
+    )
+
+
+@pytest.mark.skipif(not HAS_SOURCE_DATA, reason="source data files are not present")
+def test_actual_source_data_has_expected_counts_and_values():
+    data, _ = _actual_data()
+
+    assert len(data.compounds) == 15
+    assert len(data.in_scope()) == 15
+    assert data.records_count == 15
+    assert data.targets == ("USP1", "MDA-MB-436")
+    assert data.activity_table[0] == [
+        "Compound", "Source ID", "USP1 IC50 nM", "USP1 IC50 nM (category)",
+        "MDA-MB-436 IC50 nM", "MDA-MB-436 IC50 nM (category)",
+    ]
+    assert len(data.activity_table[1]) == 15
+
+    usp1 = data.assay("USP1", "IC50")
+    mda = data.assay("MDA-MB-436", "IC50")
+    assert usp1 is not None and len(usp1.measurements) == 12
+    assert mda is not None and len(mda.measurements) == 9
+    assert usp1.min_value == "11.6"
+    assert usp1.max_value == "18900"
+    assert mda.min_value == "37.8"
+    assert mda.max_value == "24600"
+    assert data.compound("Compound 10").measurements[0].value == "11.6"
+    assert not data.compound("Compound 13").measurements
+    assert not data.compound("Compound 14").measurements
+    assert not data.compound("Compound 15").measurements
+
+
+@pytest.mark.skipif(not HAS_SOURCE_DATA, reason="source data files are not present")
+def test_actual_validation_is_clean():
+    data, _ = _actual_data()
+
+    report = build_validation(data)
+
+    assert report.ok
+    assert report.issues == ()
+    assert report.stats["structures"] == 15
+    assert report.stats["measurements"] == 21
+
+
+@pytest.mark.skipif(not HAS_SOURCE_DATA, reason="source data files are not present")
+def test_sdf_activity_fallback_matches_excel_table():
+    structures = DataParser.parse_sdf(SDF.read_bytes())
+    records = DataParser.activity_records(structures)
+    compounds = PatentWorkflow.unify_compounds(structures, records)
+    columns, rows = PatentWorkflow.build_activity_table(compounds)
+
+    assert len(records) == 12
+    assert columns[2:] == [
+        "USP1 IC50 nM", "USP1 IC50 nM (category)",
+        "MDA-MB-436 IC50 nM", "MDA-MB-436 IC50 nM (category)",
+    ]
+    assert rows[9] == ["Compound 10", "10", "11.6", "A", "37.8", "A"]
+
+
+def test_activity_headers_are_normalized():
+    assert normalize_activity_columns([
+        "Compound", "Source ID", "USP1 IC\u2085\u2080, \u043d\u041c\n",
+        "USP1 IC\u2085\u2080, \u043d\u041c\n (category)",
+    ]) == [
+        "Compound", "Source ID", "USP1 IC50 nM", "USP1 IC50 nM (category)",
+    ]
+
+
+def test_programmatic_activity_text_uses_exact_values():
+    data = _synthetic_data()
+
+    summary = render_summary_activity(data)
+    detailed = render_detailed_activity(data)
+    examples = render_example_activity(data)
+
+    assert "USP1 IC50" in summary
+    assert "18.7 nM" in summary
+    assert "MDA-MB-436" in summary
+    assert "214 nM" in summary
+    assert "Compound 1, 18.7 nM" in detailed
+    assert "Compound 1: USP1 IC50 = 18.7 nM" in examples
+    assert "Compound 3:" not in examples
+
+
+def test_disclaimers_are_removed_without_touching_supported_facts():
+    text = "The compounds target USP1. The target is unknown. Activity data are missing."
+
+    cleaned = remove_unsupported_disclaimers(text)
+
+    assert "USP1" in cleaned
+    assert "target is unknown" not in cleaned
+    assert "Activity data are missing" not in cleaned
+
+
+def test_validation_only_blocks_disclaimers_in_summary_and_technical_field():
+    data = _synthetic_data()
+
+    summary = build_validation(data, {"SUMMARY": "Activity data are missing."})
+    examples = build_validation(data, {"EXAMPLES": "Compound 3: activity data missing."})
+
+    assert any(issue.code == "unsupported_disclaimer" and issue.section == "SUMMARY"
+               for issue in summary.issues)
+    assert not any(issue.code == "unsupported_disclaimer" for issue in examples.issues)
+
+
+def test_draft_injects_activity_and_target_after_fake_generation():
+    data = _synthetic_data()
+    evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
+    run = start_draft([], "", "", evidence, patent_data=data)
+
+    run.advance(FakeService(), lambda message: None)
+
+    assert run.error == ""
+    draft = run.sections()
+    assert "USP1" in draft["TECHNICAL FIELD"]
+    assert "18.7 nM" in draft["SUMMARY"]
+    assert "Compound 1, 18.7 nM" in draft["DETAILED DESCRIPTION"]
+    assert "Biological Activity" in draft["EXAMPLES"]
+    report = build_validation(data, draft)
+    assert report.ok, report.to_text()
+
+
+def test_docx_export_contains_filtered_activity_table_without_warnings():
+    data = _synthetic_data()
+    evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
+    run = start_draft([], "", "", evidence, patent_data=data)
+    run.advance(FakeService(), lambda message: None)
+    draft = run.sections()
+    draft.setdefault("EXAMPLES", "")
+
+    buffer = BytesIO()
+    PatentWorkflow.export_to_docx(
+        draft, buffer, activity_table=data.activity_table,
+        compounds=list(data.in_scope()), title="TEST", markush={}, patent_data=data,
+    )
+
+    document = Document(BytesIO(buffer.getvalue()))
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert "no value supplied" not in text.lower()
+    assert "data are missing" not in text.lower()
+    assert len(document.tables) == 1
+    assert len(document.tables[0].rows) == 4

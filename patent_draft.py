@@ -12,8 +12,10 @@ from patent_data import (
     render_compound_measurements,
     render_detailed_activity,
     render_example_activity,
+    render_markush_patent_text,
     render_summary_activity,
     render_technical_field_context,
+    remove_false_synthesis_gap,
     remove_unsupported_disclaimers,
 )
 from prompts import BACKGROUND_PROMPT, CLAIMS_PROMPT, SUMMARY_PROMPT, SYSTEM_PATENT_EXPERT, TECHNICAL_FIELD_PROMPT
@@ -21,8 +23,7 @@ from prompts import BACKGROUND_PROMPT, CLAIMS_PROMPT, SUMMARY_PROMPT, SYSTEM_PAT
 
 logger = logging.getLogger("ai_assistant.draft")
 SUMMARY_WORD_LIMIT = 200
-NOTE_LIMIT = 6000
-SYNTHESIS_HEADING = re.compile(r"(?im)^[ \t]*(?:соединение|compound|пример|example)[ \t]+([^\s:.]+)[.:]?[ \t]*$")
+DRAFT_NOTE_GROUP_LIMIT = 20000
 SECTION_ORDER = ("TECHNICAL FIELD", "BACKGROUND", "SUMMARY", "DETAILED DESCRIPTION", "EXAMPLES", "CLAIMS")
 
 
@@ -33,6 +34,10 @@ class DraftTask:
     prompt: str
     limit: int
     heading: str = ""
+    note_source_id: str | None = None
+    part_index: int = 1
+    part_count: int = 1
+    has_continuation: bool = False
 
 
 @dataclass
@@ -117,7 +122,9 @@ class DraftRun:
         self.translated_table = table
         text = draft[task.section]
         if task.section in {"TECHNICAL FIELD", "SUMMARY"}:
-            text = remove_unsupported_disclaimers(text)
+            text = remove_unsupported_disclaimers(text, self.patent_data)
+        if task.section == "EXAMPLES" and task.has_continuation:
+            text = remove_false_synthesis_gap(text)
         if task.section == "TECHNICAL FIELD" and self.patent_data:
             missing = [target for target in self.patent_data.targets if not _mentions(text, target)]
             if missing:
@@ -161,42 +168,6 @@ def _mentions(text: str, value: str) -> bool:
     return bool(re.search(rf"(?<!\w){re.escape(value)}(?!\w)", text, re.IGNORECASE))
 
 
-def _note_parts(text: str):
-    """Keep every source character and prefer whole paragraphs in each request."""
-    text = text.strip()
-    while text:
-        point = min(len(text), NOTE_LIMIT)
-        if point < len(text):
-            boundary = text.rfind("\n\n", 0, point)
-            if boundary < NOTE_LIMIT // 2:
-                boundary = text.rfind(" ", 0, point)
-            if boundary >= NOTE_LIMIT // 2:
-                point = boundary
-        yield text[:point].strip()
-        text = text[point:].lstrip()
-
-
-def _split_synthesis(synthesis: str):
-    headings = list(SYNTHESIS_HEADING.finditer(synthesis))
-    if not headings:
-        return {}, [synthesis] if synthesis.strip() else []
-    records = {}
-    repeated = set()
-    unlinked = [synthesis[:headings[0].start()].strip()]
-    for index, heading in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(synthesis)
-        note = synthesis[heading.start():end].strip()
-        key = heading[1].casefold()
-        if key in records:
-            unlinked.append(records.pop(key))
-            repeated.add(key)
-        if key in repeated:
-            unlinked.append(note)
-        else:
-            records[key] = note
-    return records, unlinked
-
-
 def _compound_context(data: PatentData) -> str:
     return json.dumps(
         [
@@ -213,42 +184,150 @@ def _compound_context(data: PatentData) -> str:
     )
 
 
-def _example_tasks(data: PatentData):
-    notes, unlinked = _split_synthesis(data.synthesis)
-    for compound in data.in_scope():
-        compound_id = compound.patent_id
-        original_id = compound.source_id
-        if compound.ambiguous_source_id:
-            continue
-        note = notes.pop(original_id.casefold(), "")
-        for index, part in enumerate(_note_parts(note), start=1):
-            prompt = (
-                "Write one concise English example fragment using only the source excerpt. "
-                "Retain reported quantities and units. Do not invent reagents, results or procedures. "
-                "The application inserts headings and experimental measurements separately. "
-                f"Source identifier: {original_id}.\n\nSource excerpt:\n{part}"
-            )
+def _note_text(chunks) -> str:
+    return "\n\n".join(chunk.text.strip() for chunk in chunks if chunk.text.strip())
+
+
+def _synthesis_prompt(text: str, source_id: str, part_index: int = 1, part_count: int = 1) -> str:
+    continuation = (
+        f"This is part {part_index} of {part_count} of the source text for the same compound. "
+        "Later parts may contain the final stages. "
+        if part_count > 1 else ""
+    )
+    return (
+        "Write one concise English example fragment using only the source excerpt. "
+        "Retain reported quantities and units. Do not invent reagents, results or procedures. "
+        "The source text may contain multiple procedural stages. Do not state that a stage, step, "
+        "reagent, or result is absent or missing unless the source excerpt explicitly says so. "
+        "The application inserts headings and experimental measurements separately. "
+        f"{continuation}Source identifier: {source_id}.\n\nSource excerpt:\n{text}"
+    )
+
+
+def _synthesis_tasks(compound, chunks, *, unverified: bool, note_number: int = 1):
+    text = _note_text(chunks)
+    continuation = len(chunks) > 1
+    if len(text) <= DRAFT_NOTE_GROUP_LIMIT:
+        if unverified:
             yield DraftTask(
-                "EXAMPLES", f"EXAMPLES {compound_id} ({index})", prompt, 4000,
-                heading=f"Example {compound_id.removeprefix('Compound ')} ({compound_id})" if index == 1 else "",
-            )
-    for number, note in enumerate([*unlinked, *notes.values()], start=1):
-        for index, part in enumerate(_note_parts(note), start=1):
-            yield DraftTask(
-                "EXAMPLES", f"SYNTHESIS NOTES ({number}.{index})",
+                "EXAMPLES", f"SYNTHESIS NOTES ({note_number})",
                 "Summarize the excerpt in English. Preserve source labels, values and units. "
-                "The correspondence to the SDF is unverified. Do not associate it with any output compound."
-                f"\n\nSource excerpt:\n{part}", 4000,
-                "Synthesis Notes with Unverified Compound Links" if index == 1 else "",
+                "The correspondence to the SDF is unverified. Do not associate it with any output compound. "
+                "Do not state that a stage, step, reagent, or result is absent or missing unless the "
+                "source excerpt explicitly says so."
+                f"\n\nSource excerpt:\n{text}", 4000,
+                "Synthesis Notes with Unverified Compound Links",
+                has_continuation=continuation,
             )
-    for index, part in enumerate(_note_parts(data.biology), start=1):
+            return
         yield DraftTask(
-            "EXAMPLES", f"BIOLOGICAL ASSAY NOTES ({index})",
-            "Summarize the documented assay in English. Preserve source units and conditions. "
-            "Use the excerpt only for protocol description. The application inserts the activity table "
-            "from the structured data.\n\nSource excerpt:\n" + part,
-            4000, "Biological Assay Protocols" if index == 1 else "",
+            "EXAMPLES", f"EXAMPLES {compound.patent_id} (1)",
+            _synthesis_prompt(text, compound.source_id), 4000,
+            heading=f"Example {compound.patent_id.removeprefix('Compound ')} ({compound.patent_id})",
+            note_source_id=compound.patent_id,
+            has_continuation=continuation,
         )
+        return
+
+    total = len(chunks)
+    for index, chunk in enumerate(chunks, start=1):
+        if unverified:
+            yield DraftTask(
+                "EXAMPLES", f"SYNTHESIS NOTES ({note_number}.{index})",
+                "Summarize the excerpt in English. Preserve source labels, values and units. "
+                "The correspondence to the SDF is unverified. Do not associate it with any output compound. "
+                "This source text may continue in a later fragment; do not state that a stage, step, "
+                "reagent, or result is absent or missing."
+                f"\n\nSource excerpt:\n{chunk.text}", 4000,
+                "Synthesis Notes with Unverified Compound Links" if index == 1 else "",
+                part_index=index, part_count=total, has_continuation=continuation,
+            )
+            continue
+        yield DraftTask(
+            "EXAMPLES", f"EXAMPLES {compound.patent_id} ({index})",
+            _synthesis_prompt(chunk.text, compound.source_id, index, total), 4000,
+            heading=(
+                f"Example {compound.patent_id.removeprefix('Compound ')} ({compound.patent_id})"
+                if index == 1 else ""
+            ),
+            note_source_id=compound.patent_id,
+            part_index=index,
+            part_count=total,
+            has_continuation=continuation,
+        )
+
+
+def _unlinked_groups(chunks):
+    groups = []
+    current = []
+    for chunk in chunks:
+        if current and chunk.part_index == 1:
+            groups.append(current)
+            current = []
+        current.append(chunk)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _example_tasks(data: PatentData):
+    linked = {}
+    linked_order = []
+    unlinked = []
+    for chunk in data.synthesis_notes:
+        if chunk.source_id is None:
+            unlinked.append(chunk)
+            continue
+        key = chunk.source_id.casefold()
+        if key not in linked:
+            linked[key] = []
+            linked_order.append(key)
+        linked[key].append(chunk)
+
+    used = set()
+    for compound in data.in_scope():
+        key = compound.source_id.casefold()
+        chunks = linked.get(key)
+        if not chunks or compound.ambiguous_source_id:
+            continue
+        chunks.sort(key=lambda chunk: chunk.part_index)
+        used.add(key)
+        yield from _synthesis_tasks(compound, chunks, unverified=False)
+
+    note_number = 0
+    for key in linked_order:
+        if key in used:
+            continue
+        note_number += 1
+        chunks = sorted(linked[key], key=lambda chunk: chunk.part_index)
+        yield from _synthesis_tasks(None, chunks, unverified=True, note_number=note_number)
+
+    for chunks in _unlinked_groups(unlinked):
+        note_number += 1
+        yield from _synthesis_tasks(None, chunks, unverified=True, note_number=note_number)
+
+    biology_groups = _unlinked_groups(data.biology_notes)
+    for number, chunks in enumerate(biology_groups, start=1):
+        text = _note_text(chunks)
+        if len(text) <= DRAFT_NOTE_GROUP_LIMIT:
+            yield DraftTask(
+                "EXAMPLES", f"BIOLOGICAL ASSAY NOTES ({number})",
+                "Summarize the documented assay in English. Preserve source units and conditions. "
+                "Use the excerpt only for protocol description. The application inserts the activity table "
+                "from the structured data.\n\nSource excerpt:\n" + text,
+                4000, "Biological Assay Protocols" if number == 1 else "",
+            )
+            continue
+        total = len(chunks)
+        for index, chunk in enumerate(chunks, start=1):
+            yield DraftTask(
+                "EXAMPLES", f"BIOLOGICAL ASSAY NOTES ({number}.{index})",
+                "Summarize the documented assay in English. Preserve source units and conditions. "
+                "Use the excerpt only for protocol description. The application inserts the activity table "
+                "from the structured data.\n\nSource excerpt:\n" + chunk.text,
+                4000, "Biological Assay Protocols" if index == 1 else "",
+                part_index=index, part_count=total, has_continuation=False,
+            )
 
 
 def start_draft(compounds, synthesis, biology, markush_evidence, patent_data: PatentData | None = None) -> DraftRun:
@@ -261,10 +340,11 @@ def start_draft(compounds, synthesis, biology, markush_evidence, patent_data: Pa
         )
     scope_data = patent_data.markush_evidence or markush_evidence
     scope = json.dumps(scope_data, ensure_ascii=False, indent=2)
+    markush_text = render_markush_patent_text(patent_data)
     compound_list = _compound_context(patent_data)
     targets = ", ".join(patent_data.targets) or "the target named in the supplied assay data"
     activity_context = render_technical_field_context(patent_data)
-    biology_context = next(_note_parts(biology), "")
+    biology_context = _note_text(patent_data.biology_notes)
     context = "\n\n".join(
         part for part in (f"The biological target is {targets}.", activity_context, biology_context) if part
     )
@@ -277,15 +357,16 @@ def start_draft(compounds, synthesis, biology, markush_evidence, patent_data: Pa
                   BACKGROUND_PROMPT.format(biology_data=context) +
                   "\nOnly use facts explicitly present. Omit unsupported prior-art or clinical claims.", 2000),
         DraftTask("SUMMARY", "SUMMARY",
-                  SUMMARY_PROMPT.format(markush_info=scope, compounds_data=compound_list) +
+                  SUMMARY_PROMPT.format(markush_info=markush_text, compounds_data=compound_list) +
                   "\nThe application inserts a separate activity paragraph with exact counts and ranges. "
                   "Do not state that activity data are missing and do not add a new measurement.", 4000),
         DraftTask("DETAILED DESCRIPTION", "DETAILED DESCRIPTION",
-                  "Describe the verified Formula (I) using only the supplied report. Respect the selected scope. "
-                  "Do not add chemical groups, pharmaceutical forms, therapeutic uses or independent "
-                  "combinations beyond the selected rule. The application inserts the diagram, exact "
-                  "combinations and the Biological Activity subsection."
-                  f"\n\nVerified report:\n{scope}", 6000),
+                  "Describe the verified Formula (I) using only the supplied description. Respect the selected "
+                  "scope. Do not add chemical groups, pharmaceutical forms, therapeutic uses or independent "
+                  "combinations beyond the selected rule. The application inserts the diagram, the actual "
+                  "compound combinations and the Biological Activity subsection. Do not reproduce internal "
+                  "bookkeeping field names or turn the description into a data audit."
+                  f"\n\nVerified Markush description:\n{markush_text}", 6000),
         *_example_tasks(patent_data),
         DraftTask("CLAIMS", "CLAIMS",
                   CLAIMS_PROMPT.format(markush_info=scope, compounds_data=compound_list), 6000),

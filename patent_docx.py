@@ -63,7 +63,7 @@ def export_patent_docx(
             _add_claims(document, claim_bodies)
             continue
         if heading == "DETAILED DESCRIPTION" and markush:
-            _add_formula(document, markush)
+            _add_formula(document, markush, patent_data)
         for text in content.split("\n\n"):
             text = text.strip()
             if not text:
@@ -199,22 +199,19 @@ def _add_structures(document, compounds: list):
             _add_molecule_picture(document, molecule, caption)
 
 
-def _add_formula(document, report):
+def _add_formula(document, report, patent_data=None):
     document.add_heading("Formula (I)", level=2)
     picture = draw_scaffold(report["core_smiles_with_numbered_attachment_atoms"])
     _insert_picture(document, picture, "Formula (I). Source scaffold and attachment positions.")
-    covered, total = report["source_coverage"]
-    document.add_paragraph(
-        f"Selected scope: {report['scope']}. Source coverage: {covered} of {total}. "
-        f"{report['scope_rule']}"
-    )
-    if report["scope"] == "expanded":
-        for position, values in report["allowed_groups_per_position"].items():
-            document.add_paragraph(f"{position}: {', '.join(values)}")
+    if patent_data is not None:
+        from patent_data import render_markush_patent_text
+        description = render_markush_patent_text(patent_data)
     else:
-        for number, groups in enumerate(report["observed_combinations"], start=1):
-            text = ", ".join(f"{position} = {value}" for position, value in groups.items())
-            document.add_paragraph(f"Observed combination {number}. {text}")
+        positions = ", ".join(report.get("allowed_groups_per_position") or ())
+        description = "Formula (I) is the Markush structure shown above."
+        if positions:
+            description += f" The variable substitution positions are {positions}."
+    document.add_paragraph(description)
 
 
 def _add_molecule_picture(document, molecule, caption):

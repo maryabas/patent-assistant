@@ -9,11 +9,15 @@ from docx import Document
 from document_language import CYRILLIC
 from parser import DataParser
 from patent_data import (
+    INTERNAL_FIELD_PATTERN,
+    NOTE_LIMIT,
     build_patent_data,
     normalize_activity_columns,
+    remove_false_synthesis_gap,
     remove_unsupported_disclaimers,
     render_detailed_activity,
     render_example_activity,
+    render_markush_patent_text,
     render_summary_activity,
 )
 from patent_draft import start_draft
@@ -24,7 +28,9 @@ from patent_validation import build_validation
 ROOT = Path(__file__).resolve().parents[1]
 SDF = ROOT / "ISM_mols_with_activity (2).sdf"
 XLSX = ROOT / "Insilico_USP1_structures_activities.xlsx"
+SYNTH_NOTE = ROOT / "Записка Синтетика (2).docx"
 HAS_SOURCE_DATA = SDF.exists() and XLSX.exists()
+HAS_SYNTH_NOTE = HAS_SOURCE_DATA and SYNTH_NOTE.exists()
 
 
 class FakeService:
@@ -69,6 +75,28 @@ def _synthetic_data():
             ["Compound 2", "2", "176", ""],
             ["Compound 3", "3", "", ""],
         ],
+    )
+    evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
+    return build_patent_data(
+        compounds, activity, "", "", markush_evidence=evidence, records_count=3,
+    )
+
+
+def _synthetic_data_without_activity():
+    compounds = [
+        {
+            "patent_id": f"Compound {number}",
+            "original_id": str(number),
+            "smiles": "CCO",
+            "formula": "C2H6O",
+            "mw": 46.07,
+            "ambiguous_source_id": False,
+        }
+        for number in (1, 2, 3)
+    ]
+    activity = (
+        ["Compound", "Source ID"],
+        [["Compound 1", "1"], ["Compound 2", "2"], ["Compound 3", "3"]],
     )
     evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
     return build_patent_data(
@@ -175,6 +203,109 @@ def test_validation_only_blocks_disclaimers_in_summary_and_technical_field():
     assert any(issue.code == "unsupported_disclaimer" and issue.section == "SUMMARY"
                for issue in summary.issues)
     assert not any(issue.code == "unsupported_disclaimer" for issue in examples.issues)
+
+
+def test_disclaimers_are_data_aware():
+    with_activity = _synthetic_data()
+    without_activity = _synthetic_data_without_activity()
+
+    assert remove_unsupported_disclaimers(
+        "Activity data are missing. The compounds target USP1.", with_activity,
+    ) == "The compounds target USP1."
+    assert remove_unsupported_disclaimers(
+        "Activity data are missing.", without_activity,
+    ) == "Activity data are missing."
+
+    report = build_validation(without_activity, {"SUMMARY": "Activity data are missing."})
+    assert not any(issue.code == "unsupported_disclaimer" for issue in report.issues)
+    assert any(issue.code == "no_activity" for issue in report.issues)
+
+
+def test_continued_synthesis_note_is_grouped_with_its_final_stage():
+    compounds = [{
+        "patent_id": "Compound 7",
+        "original_id": "7",
+        "smiles": "CCO",
+        "formula": "C2H6O",
+        "mw": 46.07,
+        "ambiguous_source_id": False,
+    }]
+    synthesis = (
+        "Compound 7\n\n"
+        + "The intermediate was prepared and purified. " * 140
+        + "\n\nFinal step: the product was obtained and characterized.\n\n"
+    )
+    assert len(synthesis) > NOTE_LIMIT
+    evidence = {"covered_compounds": ["Compound 7"]}
+    data = build_patent_data(
+        compounds, (["Compound", "Source ID"], [["Compound 7", "7"]]),
+        synthesis, "", markush_evidence=evidence, records_count=1,
+    )
+
+    chunks = [chunk for chunk in data.synthesis_notes if chunk.source_id == "7"]
+    assert [chunk.part_index for chunk in chunks] == [1, 2]
+    assert [chunk.part_count for chunk in chunks] == [2, 2]
+    assert "Final step" not in chunks[0].text
+    assert "Final step" in chunks[1].text
+
+    run = start_draft([], synthesis, "", evidence, patent_data=data)
+    tasks = [task for task in run.tasks if task.note_source_id == "Compound 7"]
+    assert len(tasks) == 1
+    assert tasks[0].has_continuation
+    assert "Final step" in tasks[0].prompt
+    assert remove_false_synthesis_gap(
+        "The final step is not described. The product was obtained."
+    ) == "The product was obtained."
+
+
+@pytest.mark.skipif(not HAS_SYNTH_NOTE, reason="source synthesis note is not present")
+def test_actual_compound_7_note_is_complete_in_one_task():
+    structures = DataParser.parse_sdf(SDF.read_bytes())
+    records = DataParser.parse_tabular(XLSX.read_bytes(), XLSX.name)
+    compounds = PatentWorkflow.unify_compounds(structures, records)
+    activity = PatentWorkflow.build_activity_table(compounds)
+    report = analyse_markush(compounds, "")
+    synthesis = DataParser.parse_note(SYNTH_NOTE.read_bytes(), SYNTH_NOTE.name)
+    data = build_patent_data(
+        compounds, activity, synthesis, "", markush_report=report, records_count=len(records),
+    )
+
+    chunks = [chunk for chunk in data.synthesis_notes if chunk.source_id == "7"]
+    assert [chunk.part_index for chunk in chunks] == [1, 2]
+    assert [chunk.part_count for chunk in chunks] == [2, 2]
+    assert len(chunks[0].text) == 5961
+    assert len(chunks[1].text) == 2012
+
+    run = start_draft([], synthesis, "", {}, patent_data=data)
+    tasks = [task for task in run.tasks if task.note_source_id == "Compound 7"]
+    assert len(tasks) == 1
+    assert tasks[0].has_continuation
+    assert chunks[0].text in tasks[0].prompt
+    assert chunks[1].text in tasks[0].prompt
+
+
+@pytest.mark.skipif(not HAS_SOURCE_DATA, reason="source data files are not present")
+def test_markush_patent_text_and_docx_hide_internal_fields():
+    data, report = _actual_data()
+
+    description = render_markush_patent_text(data)
+    assert "R1" in description
+    assert not INTERNAL_FIELD_PATTERN.search(description)
+
+    validation = build_validation(
+        data, {"DETAILED DESCRIPTION": "Observed combination 1. Source coverage: 15 of 15."},
+    )
+    assert any(issue.code == "internal_field_leak" for issue in validation.issues)
+
+    buffer = BytesIO()
+    PatentWorkflow.export_to_docx(
+        {"DETAILED DESCRIPTION": "Verified description."}, buffer,
+        compounds=[], title="TEST", markush=data.markush_evidence, patent_data=data,
+    )
+    document = Document(BytesIO(buffer.getvalue()))
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert "Formula (I)" in text
+    assert not INTERNAL_FIELD_PATTERN.search(text)
 
 
 def test_draft_injects_activity_and_target_after_fake_generation():

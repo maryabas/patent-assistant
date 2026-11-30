@@ -26,11 +26,27 @@ UNIT_MAP = {
 }
 CATEGORY_SUFFIX = " (category)"
 
-DISCLAIMER_PATTERNS = (
+TARGET_DISCLAIMER_PATTERNS = (
     re.compile(r"\btarget\b.{0,80}\b(?:unknown|not\s+(?:known|specified|identified|determined))\b", re.IGNORECASE),
+)
+ACTIVITY_DISCLAIMER_PATTERNS = (
     re.compile(r"\b(?:biological|activity|experimental)\b.{0,50}\b(?:data|results?)\b.{0,30}\b(?:missing|absent|not\s+(?:available|provided|reported|supplied))\b", re.IGNORECASE),
     re.compile(r"\bno\b.{0,40}\b(?:biological|activity|experimental)\b.{0,30}\b(?:data|results?)\b", re.IGNORECASE),
-    re.compile(r"\b(?:data|results?)\b.{0,30}\b(?:missing|not\s+(?:available|provided|reported|supplied))\b", re.IGNORECASE),
+    re.compile(r"\b(?:no|without)\b.{0,60}\b(?:biological|pharmacological|activity|assay|experimental)\b.{0,40}\b(?:evaluation|characterization|characterisation|testing|study|studies|data|results?|measurements?)\b", re.IGNORECASE),
+    re.compile(r"\b(?:biological|pharmacological|activity|assay|experimental)\b.{0,40}\b(?:evaluation|characterization|characterisation|testing|study|studies|data|results?|measurements?)\b.{0,40}\b(?:was|were|is|are|has|have)?\s*(?:not|never)\s+(?:performed|conducted|provided|reported|described|disclosed|available|included|obtained)\b", re.IGNORECASE),
+    re.compile(r"\b(?:absence|lack)\s+of\b.{0,50}\b(?:biological|pharmacological|activity|assay|experimental)\b.{0,30}\b(?:data|results?|measurements?|evaluation|characterization)\b", re.IGNORECASE),
+    re.compile(r"\b(?:data|results?|measurements?)\b.{0,30}\b(?:do|does|did)\s+not\s+(?:contain|include|comprise|provide|report)\b.{0,30}\b(?:biological|activity|experimental)\b", re.IGNORECASE),
+)
+DISCLAIMER_PATTERNS = TARGET_DISCLAIMER_PATTERNS + ACTIVITY_DISCLAIMER_PATTERNS
+SYNTHESIS_GAP_PATTERNS = (
+    re.compile(r"\b(?:final|last|subsequent|next|later|remaining)\s+(?:stage|step|reaction|transformation|procedure)\b.{0,120}\b(?:not|missing|absent|omitted|undescribed|unavailable)\b", re.IGNORECASE),
+    re.compile(r"\b(?:not|never)\s+(?:described|reported|provided|disclosed|available|included|presented|specified)\b.{0,120}\b(?:stage|step|reaction|transformation|procedure)\b", re.IGNORECASE),
+    re.compile(r"\bno\b.{0,40}\b(?:final|last|subsequent|remaining)\b.{0,20}\b(?:stage|step|reaction|procedure)\b.{0,60}\b(?:described|reported|provided|disclosed|present)\b", re.IGNORECASE),
+)
+INTERNAL_FIELD_PATTERN = re.compile(
+    r"\b(?:observed\s+combinations?|source[_ ]coverage|scope[_ ]rule|covered[_ ]compounds|"
+    r"excluded[_ ]compounds|observed[_ ]combination[_ ]count|scope[_ ]combination[_ ]count)\b",
+    re.IGNORECASE,
 )
 
 
@@ -85,6 +101,16 @@ class NoteChunk:
     source_id: str | None
     text: str
     linked: bool
+    part_index: int = 1
+    part_count: int = 1
+
+    @property
+    def has_next(self) -> bool:
+        return self.part_index < self.part_count
+
+    @property
+    def is_continuation(self) -> bool:
+        return self.part_index > 1
 
 
 @dataclass(frozen=True)
@@ -236,6 +262,15 @@ def split_synthesis_note(synthesis: str):
     return records, unlinked
 
 
+def _append_note_chunks(
+    chunks: list[NoteChunk], kind: Literal["synthesis", "biology"], source_id: str | None,
+    text: str, linked: bool,
+) -> None:
+    parts = list(split_note_parts(text))
+    for index, part in enumerate(parts, start=1):
+        chunks.append(NoteChunk(kind, source_id, part, linked, index, len(parts)))
+
+
 def _build_note_chunks(synthesis: str, biology: str, known_ids: set[str]) -> tuple[tuple[NoteChunk, ...], tuple[NoteChunk, ...]]:
     synthesis_chunks = []
     biology_chunks = []
@@ -243,12 +278,12 @@ def _build_note_chunks(synthesis: str, biology: str, known_ids: set[str]) -> tup
         records, unlinked = split_synthesis_note(synthesis)
         for text in unlinked:
             if text.strip():
-                synthesis_chunks.append(NoteChunk("synthesis", None, text.strip(), False))
+                _append_note_chunks(synthesis_chunks, "synthesis", None, text, False)
         for key, text in records.items():
             if text.strip():
-                synthesis_chunks.append(NoteChunk("synthesis", key, text.strip(), key in known_ids))
+                _append_note_chunks(synthesis_chunks, "synthesis", key, text, key in known_ids)
     if biology.strip():
-        biology_chunks.append(NoteChunk("biology", None, biology.strip(), False))
+        _append_note_chunks(biology_chunks, "biology", None, biology, False)
     return tuple(synthesis_chunks), tuple(biology_chunks)
 
 
@@ -472,7 +507,73 @@ def render_technical_field_context(data: PatentData) -> str:
     return "Biological evaluation included the " + ", ".join(labels) + " assays."
 
 
-def remove_unsupported_disclaimers(text: str) -> str:
+def render_markush_patent_text(data: PatentData) -> str:
+    """Render Markush scope for the patent text without internal JSON field names."""
+    evidence = data.markush_evidence or {}
+    allowed = evidence.get("allowed_groups_per_position") or {}
+    positions = list(allowed)
+    if not positions:
+        return "Formula (I) is the Markush structure shown above."
+    lines = [
+        "Formula (I) is the Markush structure shown above. "
+        f"The variable substitution positions are {', '.join(positions)}."
+    ]
+    if evidence.get("scope") == "expanded":
+        lines.append(
+            "In the selected scope, each position independently uses the groups defined for that position."
+        )
+    else:
+        lines.append(
+            "In the selected scope, the allowed substitution patterns are limited to those "
+            "supported by the source compounds."
+        )
+    lines.append("The individual groups at each position are defined by the selected Markush scope.")
+    return "\n\n".join(lines)
+
+
+def _disclaimer_patterns(data: PatentData | None) -> tuple[re.Pattern, ...]:
+    if data is None:
+        return DISCLAIMER_PATTERNS
+    patterns = []
+    if data.targets:
+        patterns.extend(TARGET_DISCLAIMER_PATTERNS)
+    if any(assay.measurements for assay in data.assays):
+        patterns.extend(ACTIVITY_DISCLAIMER_PATTERNS)
+    return tuple(patterns)
+
+
+def unsupported_disclaimers(text: str, data: PatentData | None = None) -> list[str]:
+    patterns = _disclaimer_patterns(data)
+    if not patterns or not text.strip():
+        return []
+    found = []
+    for paragraph in text.split("\n\n"):
+        for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
+            if sentence.strip() and any(pattern.search(sentence) for pattern in patterns):
+                found.append(sentence.strip())
+    return found
+
+
+def remove_unsupported_disclaimers(text: str, data: PatentData | None = None) -> str:
+    if not text.strip():
+        return text
+    patterns = _disclaimer_patterns(data)
+    if not patterns:
+        return text
+    paragraphs = []
+    for paragraph in text.split("\n\n"):
+        sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+        kept = [
+            sentence for sentence in sentences
+            if sentence.strip() and not any(pattern.search(sentence) for pattern in patterns)
+        ]
+        if kept:
+            paragraphs.append(" ".join(kept).strip())
+    return "\n\n".join(paragraphs).strip()
+
+
+def remove_false_synthesis_gap(text: str) -> str:
+    """Remove claims that a final synthesis stage is absent from a continued note."""
     if not text.strip():
         return text
     paragraphs = []
@@ -480,7 +581,7 @@ def remove_unsupported_disclaimers(text: str) -> str:
         sentences = re.split(r"(?<=[.!?])\s+", paragraph)
         kept = [
             sentence for sentence in sentences
-            if sentence.strip() and not any(pattern.search(sentence) for pattern in DISCLAIMER_PATTERNS)
+            if sentence.strip() and not any(pattern.search(sentence) for pattern in SYNTHESIS_GAP_PATTERNS)
         ]
         if kept:
             paragraphs.append(" ".join(kept).strip())

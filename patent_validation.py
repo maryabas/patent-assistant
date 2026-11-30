@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import re
 
-from patent_data import DISCLAIMER_PATTERNS, PatentData, ValidationIssue, ValidationReport
+from patent_data import (
+    INTERNAL_FIELD_PATTERN,
+    PatentData,
+    ValidationIssue,
+    ValidationReport,
+    unsupported_disclaimers,
+)
 
 
 COMPOUND_ID = re.compile(r"Compound (\d+)\Z")
@@ -22,6 +28,7 @@ def build_validation(data: PatentData, sections: dict[str, str] | None = None) -
     if sections:
         issues.extend(_validate_sections(data, sections))
 
+    evidence = data.markush_evidence or {}
     stats = {
         "structures": len(data.compounds),
         "in_scope": len(in_scope),
@@ -32,6 +39,8 @@ def build_validation(data: PatentData, sections: dict[str, str] | None = None) -
         "synthesis_note_chunks": len(data.synthesis_notes),
         "biology_note_chunks": len(data.biology_notes),
         "excluded_structures": len(data.compounds) - len(in_scope),
+        "observed_combinations": len(evidence.get("observed_combinations") or ()),
+        "covered_structures": len(evidence.get("covered_compounds") or ()),
     }
     return ValidationReport(tuple(issues), stats)
 
@@ -150,24 +159,37 @@ def _validate_data(data: PatentData, in_scope, measurements) -> list[ValidationI
 
 def _validate_sections(data: PatentData, sections: dict[str, str]) -> list[ValidationIssue]:
     issues = []
-    if data.assays:
-        for section in ("TECHNICAL FIELD", "SUMMARY"):
-            text = sections.get(section, "")
-            if text.strip() and any(pattern.search(text) for pattern in DISCLAIMER_PATTERNS):
-                issues.append(_issue(
-                    "error", "unsupported_disclaimer",
-                    "The section states that the supplied target or activity data are missing.",
-                    section=section,
-                ))
+    for section in ("TECHNICAL FIELD", "SUMMARY"):
+        text = sections.get(section, "")
+        if unsupported_disclaimers(text, data):
+            issues.append(_issue(
+                "error", "unsupported_disclaimer",
+                "The section states that the supplied target or activity data are missing.",
+                section=section,
+            ))
+
+    detailed = sections.get("DETAILED DESCRIPTION", "")
+    leaked = INTERNAL_FIELD_PATTERN.findall(detailed)
+    if leaked:
+        issues.append(_issue(
+            "error", "internal_field_leak",
+            "The Detailed Description contains internal Markush field names: "
+            + ", ".join(dict.fromkeys(leaked)) + ".",
+            section="DETAILED DESCRIPTION",
+        ))
 
     summary = sections.get("SUMMARY", "")
-    detailed = sections.get("DETAILED DESCRIPTION", "")
     technical = sections.get("TECHNICAL FIELD", "")
     if data.assays:
-        if summary and not any(_mentions(summary, assay.target or assay.label) for assay in data.assays):
+        missing_targets = [
+            assay.target or assay.label for assay in data.assays
+            if not _mentions(summary, assay.target or assay.label)
+        ]
+        if summary and missing_targets:
             issues.append(_issue(
                 "error", "summary_missing_activity",
-                "The Summary does not mention the supplied assay data.",
+                "The Summary does not mention the supplied assay data: "
+                + ", ".join(missing_targets) + ".",
                 section="SUMMARY",
             ))
         if detailed and not any(_mentions(detailed, assay.target or assay.label) for assay in data.assays):

@@ -9,6 +9,7 @@ from patent_data import (
     ValidationReport,
     unsupported_disclaimers,
 )
+from patent_diagnostics import analyze_section_overlap
 
 
 COMPOUND_ID = re.compile(r"Compound (\d+)\Z")
@@ -159,6 +160,18 @@ def _validate_data(data: PatentData, in_scope, measurements) -> list[ValidationI
 
 def _validate_sections(data: PatentData, sections: dict[str, str]) -> list[ValidationIssue]:
     issues = []
+    if "FRONT MATTER" in sections:
+        issues.append(_issue(
+            "error", "unsplit_front_matter",
+            "The combined front matter must be split into TECHNICAL FIELD and BACKGROUND.",
+        ))
+    overlap = analyze_section_overlap(sections)
+    if overlap.repeated_fragments:
+        issues.append(_issue(
+            "warning", "repeated_front_sections",
+            f"{overlap.repeated_fragments} repeated text fragment(s) across: "
+            + ", ".join(overlap.repeated_sections) + ".",
+        ))
     for section in ("TECHNICAL FIELD", "SUMMARY"):
         text = sections.get(section, "")
         if unsupported_disclaimers(text, data):

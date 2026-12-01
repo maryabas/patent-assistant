@@ -55,8 +55,11 @@ def prepare_english_document(
     activity_table: ActivityTable,
     source_ids: Iterable[str],
     progress_callback: Callable[[str], None] | None = None,
+    *,
+    clean_sections: bool = True,
 ) -> tuple[dict[str, str], ActivityTable]:
-    draft = {section: clean_section_text(section, content) for section, content in draft.items()}
+    if clean_sections:
+        draft = {section: clean_section_text(section, content) for section, content in draft.items()}
     columns, rows = activity_table
     columns = english_activity_headers(columns)
     identifiers = {

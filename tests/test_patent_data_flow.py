@@ -2,11 +2,13 @@ import json
 import re
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from docx import Document
 
 from document_language import CYRILLIC
+from llm_service import YandexQwenService
 from parser import DataParser
 from patent_data import (
     INTERNAL_FIELD_PATTERN,
@@ -41,6 +43,11 @@ class FakeService:
     def generate_json(self, system, prompt, max_completion_tokens=1000, task=""):
         if task == "CLAIMS":
             return {"claims": [{"id": "independent", "depends_on": [], "text": "A compound of Formula (I)."}]}
+        if task == "FRONT MATTER":
+            return {
+                "TECHNICAL FIELD": "The invention relates to USP1 inhibitors.",
+                "BACKGROUND": "USP1 is the biological target described in the supplied materials.",
+            }
         batch = json.loads(prompt)
         return {key: re.sub(CYRILLIC, "x", value) for key, value in batch.items()}
 
@@ -422,6 +429,216 @@ def test_detailed_description_keeps_explicit_markush_definitions():
         for value in data.markush_evidence["allowed_groups_per_position"]["R1"]
     )
     assert not INTERNAL_FIELD_PATTERN.search(detailed)
+
+
+def test_front_matter_is_one_task_and_splits_into_technical_field_and_background():
+    data = _synthetic_data()
+    evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
+    run = start_draft([], "", "", evidence, patent_data=data)
+
+    front = [task for task in run.tasks if task.section == "FRONT MATTER"]
+    assert len(front) == 1
+    assert front[0].covers == ("TECHNICAL FIELD", "BACKGROUND")
+    assert "TECHNICAL FIELD" in front[0].prompt
+    assert "BACKGROUND" in front[0].prompt
+    assert "USP1" in front[0].prompt
+    assert not any(task.section in {"TECHNICAL FIELD", "BACKGROUND"} for task in run.tasks)
+
+    run.advance(FakeService(), lambda message: None)
+
+    assert run.error == ""
+    draft = run.sections()
+    assert "FRONT MATTER" not in draft
+    assert "USP1" in draft["TECHNICAL FIELD"]
+    assert "USP1" in draft["BACKGROUND"]
+    report = build_validation(data, draft)
+    assert report.ok, report.to_text()
+    assert run.text_health().ok
+    assert [item.label for item in run.diagnostics[1:]] == [task.label for task in run.tasks]
+    assert all(row["Входные токены"] == "—" for row in run.diagnostic_rows())
+
+
+def test_front_matter_preserves_text_with_heading_like_lines_and_crlf():
+    data = _synthetic_data()
+    run = start_draft([], "", "", {}, patent_data=data)
+    bodies = {
+        "TECHNICAL FIELD": "The data concern USP1 and MDA-MB-436.\r\n\r\nBACKGROUND\r\nA complete field paragraph.",
+        "BACKGROUND": "Prior work is described here.\n\nTECHNICAL FIELD\nA complete background paragraph.",
+    }
+
+    class HeadingsService(FakeService):
+        def generate_json(self, system, prompt, max_completion_tokens=1000, task=""):
+            if task == "FRONT MATTER":
+                return bodies
+            return super().generate_json(system, prompt, max_completion_tokens, task)
+
+    run.advance(HeadingsService(), lambda _: None)
+
+    assert run.complete
+    assert all(run.sections()[name] == body for name, body in bodies.items())
+    diagnostic = next(item for item in run.diagnostics if item.label == "FRONT MATTER")
+    assert diagnostic.split_ok
+    assert diagnostic.split == tuple((name, len(body)) for name, body in bodies.items())
+
+
+def test_front_matter_flags_cross_section_repetitions_without_removing_text():
+    data = _synthetic_data()
+    run = start_draft([], "", "", {}, patent_data=data)
+    sentence = "The documented compounds were evaluated in USP1 and MDA-MB-436 assays."
+
+    class RepeatingService(FakeService):
+        def complete(self, system, prompt, max_completion_tokens=1000, task=""):
+            if task == "SUMMARY":
+                return sentence
+            return super().complete(system, prompt, max_completion_tokens, task)
+
+        def generate_json(self, system, prompt, max_completion_tokens=1000, task=""):
+            if task == "FRONT MATTER":
+                return {"TECHNICAL FIELD": sentence, "BACKGROUND": sentence.upper()[:-1] + "!"}
+            return super().generate_json(system, prompt, max_completion_tokens, task)
+
+    run.advance(RepeatingService(), lambda _: None)
+
+    assert run.complete
+    assert run.sections()["TECHNICAL FIELD"] == sentence
+    assert run.sections()["SUMMARY"].startswith(sentence)
+    health = run.text_health()
+    assert health.repeated_fragments == 1
+    assert health.repeated_sections == ("TECHNICAL FIELD", "BACKGROUND", "SUMMARY")
+    report = build_validation(data, run.sections())
+    assert any(issue.code == "repeated_front_sections" and issue.severity == "warning"
+               for issue in report.issues)
+    assert run.text_health({**run.sections(), "SUMMARY": ""}).missing_sections == ("SUMMARY",)
+
+
+def test_front_matter_splits_crlf_headings():
+    data = _synthetic_data()
+    evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
+    run = start_draft([], "", "", evidence, patent_data=data)
+    run.finished["FRONT MATTER"] = (
+        "TECHNICAL FIELD\r\n\r\nUSP1 field.\r\n\r\nBACKGROUND\r\n\r\nUSP1 background."
+    )
+
+    draft = run.sections()
+
+    assert draft["TECHNICAL FIELD"] == "USP1 field."
+    assert draft["BACKGROUND"] == "USP1 background."
+
+
+@pytest.mark.parametrize(("extra", "expected_error"), [
+    ({}, "BACKGROUND"),
+    ({"BACKGROUND": "Background.", "background": "Collision."}, "ключи"),
+    ({"BACKGROUND": "Background.", "SUMMARY": "An extra field."}, "ключи"),
+])
+def test_front_matter_rejects_missing_colliding_and_unexpected_keys(extra, expected_error):
+    data = _synthetic_data()
+    evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
+    run = start_draft([], "", "", evidence, patent_data=data)
+
+    class MissingBackgroundService(FakeService):
+        def generate_json(self, system, prompt, max_completion_tokens=1000, task=""):
+            if task == "FRONT MATTER":
+                return {"TECHNICAL FIELD": "The invention relates to USP1.", **extra}
+            return super().generate_json(system, prompt, max_completion_tokens, task)
+
+    run.advance(MissingBackgroundService(), lambda message: None)
+
+    assert expected_error in run.error
+    assert "FRONT MATTER" not in run.finished
+    assert run.diagnostics[-1].status == "error"
+    assert run.diagnostics[-1].validation == "ошибка проверки ответа"
+    assert run.diagnostics[-1].split_ok is False
+
+
+def _local_yandex(*responses):
+    remaining = iter(responses)
+    limits = []
+
+    def create(**options):
+        limits.append(options["max_completion_tokens"])
+        text, finish_reason, usage = next(remaining)
+        choice = SimpleNamespace(message=SimpleNamespace(content=text), finish_reason=finish_reason)
+        return SimpleNamespace(choices=[choice], usage=usage)
+
+    service = object.__new__(YandexQwenService)
+    service.model_uri = "gpt://private-config/model"
+    service.reasoning_effort = None
+    service.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    service.reset_usage_totals()
+    return service, limits
+
+
+def test_front_matter_report_counts_both_attempts_and_keeps_text_out_of_logs(caplog):
+    run = start_draft([], "", "", {}, patent_data=_synthetic_data())
+    run.tasks = run.tasks[:1]
+    private_text = "PRIVATE_RESPONSE_TEXT"
+    content = json.dumps({"TECHNICAL FIELD": "The field concerns USP1 inhibitors.", "BACKGROUND": private_text})
+    service, limits = _local_yandex(
+        (private_text, "length", SimpleNamespace(prompt_tokens=20, completion_tokens=40)),
+        (content, "stop", SimpleNamespace(prompt_tokens=20, completion_tokens=12)),
+    )
+
+    with caplog.at_level("INFO"):
+        run.advance(service, lambda _: None)
+
+    assert run.complete
+    assert limits == [run.tasks[0].limit, run.tasks[0].limit * 2]
+    table, front = run.diagnostics
+    assert table.usage is None
+    assert front.usage.requests == 2
+    rows = run.diagnostic_rows()
+    assert rows[-1]["Входные токены"] == "40"
+    assert rows[-1]["Выходные токены"] == "52"
+    assert front.duration_seconds >= 0
+    assert front.validation == "ok"
+    assert private_text not in caplog.text
+    assert private_text not in repr(rows)
+    assert "private-config" not in caplog.text
+
+
+def test_front_matter_rejects_duplicate_keys_in_raw_json():
+    run = start_draft([], "", "", {}, patent_data=_synthetic_data())
+    duplicate = '{"TECHNICAL FIELD":"USP1 field","BACKGROUND":"First","BACKGROUND":"Second"}'
+    service, _ = _local_yandex((duplicate, "stop", None))
+
+    run.advance(service, lambda _: None)
+
+    assert "некорректный JSON" in run.error
+    assert "FRONT MATTER" not in run.finished
+    assert run.diagnostics[-1].split_ok is False
+    assert run.diagnostic_rows()[-1]["Входные токены"] == "—"
+
+
+def test_validation_rejects_unsplit_front_matter():
+    data = _synthetic_data()
+    report = build_validation(
+        data,
+        {"FRONT MATTER": "TECHNICAL FIELD\n\nText.\n\nBACKGROUND\n\nText."},
+    )
+
+    assert any(issue.code == "unsplit_front_matter" for issue in report.issues)
+
+
+def test_front_matter_removes_unknown_target_disclaimer_and_adds_target():
+    data = _synthetic_data()
+    evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
+    run = start_draft([], "", "", evidence, patent_data=data)
+
+    class UnknownTargetService(FakeService):
+        def generate_json(self, system, prompt, max_completion_tokens=1000, task=""):
+            if task == "FRONT MATTER":
+                return {
+                    "TECHNICAL FIELD": "The target is unknown.",
+                    "BACKGROUND": "USP1 is discussed in the supplied materials.",
+                }
+            return super().generate_json(system, prompt, max_completion_tokens, task)
+
+    run.advance(UnknownTargetService(), lambda message: None)
+
+    assert run.error == ""
+    technical = run.sections()["TECHNICAL FIELD"]
+    assert "target is unknown" not in technical.lower()
+    assert "USP1" in technical
 
 
 def test_draft_injects_activity_and_target_after_fake_generation():

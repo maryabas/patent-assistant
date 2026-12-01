@@ -36,7 +36,7 @@ def build_downloads(draft, activity_table, compounds, *, title="DRAFT INTERNATIO
     try:
         pdf = docx_to_pdf(word)
     except Exception:
-        logger.exception("Ошибка при экспорте в PDF.")
+        logger.error("Ошибка при экспорте в PDF.")
         pdf = None
     return word, pdf
 
@@ -111,7 +111,7 @@ if st.button("Проверить файлы"):
     except ValueError as error:
         st.error(f"Чтение и сопоставление: {error}")
     except Exception:
-        logger.exception("Ошибка чтения исходных файлов.")
+        logger.error("Ошибка чтения исходных файлов.")
         st.error("Не удалось прочитать исходные файлы. Подробности в терминале.")
 
 if 'inputs' not in st.session_state:
@@ -214,8 +214,8 @@ if 'markush_report' in st.session_state and st.session_state['markush_report'][0
                 except YandexServiceError as error:
                     run.error = f"Подключение к Yandex AI Studio: {error}"
                 except Exception:
-                    logger.exception("Неожиданная ошибка генерации.")
-                    run.error = "Генерация приостановлена. Подробности ошибки в терминале."
+                    logger.error("Неожиданная ошибка генерации.")
+                    run.error = "Генерация приостановлена из-за неожиданной ошибки."
                 if run.error:
                     status.update(label="Генерация приостановлена", state="error")
                 else:
@@ -236,6 +236,12 @@ if 'draft_run' in st.session_state:
                     draft[section] = st.text_area(section, value=content, height=360, key=f'draft_edit_{section}')
                 else:
                     st.text(content)
+    with st.expander("Диагностика генерации"):
+        diagnostics = run.diagnostic_rows()
+        if diagnostics:
+            st.dataframe(pd.DataFrame(diagnostics), hide_index=True)
+        st.text(run.text_health(draft).to_text())
+    if draft:
         patent_data = run.patent_data or st.session_state.get('patent_data')
         validation = build_validation(patent_data, draft) if patent_data else st.session_state.get('validation')
         if validation:

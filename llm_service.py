@@ -25,6 +25,22 @@ class InvalidJSONResponseError(YandexServiceError):
     """Ответ модели не удалось прочитать как объект JSON."""
 
 
+def _empty_usage() -> dict[str, int | None]:
+    return {
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+    }
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON keys")
+    return result
+
+
 class YandexQwenService:
     def __init__(
         self,
@@ -50,6 +66,17 @@ class YandexQwenService:
             project=self.folder_id,
             timeout=180.0,
         )
+        self.last_usage: dict[str, int | None] | None = None
+        self.last_elapsed_seconds: float | None = None
+        self._usage_totals = _empty_usage()
+        self._usage_totals["requests"] = 0
+
+    def reset_usage_totals(self) -> None:
+        self._usage_totals = _empty_usage()
+        self._usage_totals["requests"] = 0
+
+    def usage_snapshot(self) -> dict[str, int | None]:
+        return dict(self._usage_totals)
 
     def complete(
         self,
@@ -69,6 +96,7 @@ class YandexQwenService:
         *,
         max_completion_tokens: int = DEFAULT_MAX_COMPLETION_TOKENS,
         task: str = "JSON",
+        strict_keys: bool = False,
     ) -> dict[str, Any]:
         text = self._request(
             system_prompt,
@@ -79,8 +107,8 @@ class YandexQwenService:
             json_object=True,
         )
         try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
+            data = json.loads(text, object_pairs_hook=_unique_json_object if strict_keys else None)
+        except ValueError:
             raise InvalidJSONResponseError(
                 f"{task}. Модель вернула некорректный JSON."
             ) from None
@@ -89,6 +117,14 @@ class YandexQwenService:
                 f"{task}. Модель должна вернуть объект JSON."
             )
         return data
+
+    def generate_strict_json(
+        self, system_prompt: str, user_prompt: str, *, max_completion_tokens: int, task: str,
+    ) -> dict[str, Any]:
+        return self.generate_json(
+            system_prompt, user_prompt, max_completion_tokens=max_completion_tokens,
+            task=task, strict_keys=True,
+        )
 
     def _request(
         self,
@@ -119,7 +155,7 @@ class YandexQwenService:
         except APIConnectionError:
             raise YandexServiceError(f"{task}. Не удалось подключиться к Yandex AI Studio.") from None
         except APIStatusError as error:
-            logger.warning("%s. HTTP %s. ID запроса: %s.", task, error.status_code, error.request_id)
+            logger.warning("%s. HTTP %s.", task, error.status_code)
             if error.status_code == 401:
                 detail = "Проверьте YANDEX_API_KEY."
             elif error.status_code in (403, 404):
@@ -132,18 +168,30 @@ class YandexQwenService:
 
         usage = response.usage
         choice = response.choices[0] if response.choices else None
+        usage_values = {
+            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+            "completion_tokens": getattr(usage, "completion_tokens", None),
+            "reasoning_tokens": getattr(
+                getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None,
+            ),
+            "total_tokens": getattr(usage, "total_tokens", None),
+        }
+        self.last_usage = usage_values
+        self.last_elapsed_seconds = perf_counter() - started
+        self._usage_totals["requests"] = (self._usage_totals["requests"] or 0) + 1
+        for name, value in usage_values.items():
+            if isinstance(value, int):
+                self._usage_totals[name] = (self._usage_totals[name] or 0) + value
         logger.info(
-            "%s. model=%s limit=%d reasoning_effort=%s prompt_tokens=%s completion_tokens=%s reasoning_tokens=%s "
-            "finish_reason=%s elapsed_s=%.2f",
+            "%s. limit=%d reasoning_effort=%s prompt_tokens=%s completion_tokens=%s reasoning_tokens=%s "
+            "elapsed_s=%.2f",
             task,
-            self.model_name,
             max_completion_tokens,
             self.reasoning_effort,
-            getattr(usage, "prompt_tokens", None),
-            getattr(usage, "completion_tokens", None),
-            getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None),
-            choice.finish_reason if choice else None,
-            perf_counter() - started,
+            usage_values["prompt_tokens"],
+            usage_values["completion_tokens"],
+            usage_values["reasoning_tokens"],
+            self.last_elapsed_seconds,
         )
 
         if choice is None:

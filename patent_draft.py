@@ -2,10 +2,12 @@ from dataclasses import dataclass, field
 import json
 import logging
 import re
+from time import perf_counter
 
 from document_language import clean_section_text, prepare_english_document
-from llm_service import TruncatedResponseError, YandexServiceError
+from llm_service import InvalidJSONResponseError, TruncatedResponseError, YandexServiceError
 from patent_claims import build_claims_text, parse_claims_text
+from patent_diagnostics import StageDiagnostic, StageUsage, analyze_section_overlap
 from patent_data import (
     PatentData,
     build_patent_data,
@@ -17,14 +19,17 @@ from patent_data import (
     remove_false_synthesis_gap,
     remove_unsupported_disclaimers,
     split_analytical_content,
+    unsupported_disclaimers,
 )
-from prompts import BACKGROUND_PROMPT, CLAIMS_PROMPT, SUMMARY_PROMPT, SYSTEM_PATENT_EXPERT, TECHNICAL_FIELD_PROMPT
+from patent_validation import build_validation
+from prompts import CLAIMS_PROMPT, FRONT_MATTER_PROMPT, SUMMARY_PROMPT, SYSTEM_PATENT_EXPERT
 
 
 logger = logging.getLogger("ai_assistant.draft")
 SUMMARY_WORD_LIMIT = 200
 DRAFT_NOTE_GROUP_LIMIT = 20000
 SECTION_ORDER = ("TECHNICAL FIELD", "BACKGROUND", "SUMMARY", "DETAILED DESCRIPTION", "EXAMPLES", "CLAIMS")
+FRONT_MATTER_SECTIONS = ("TECHNICAL FIELD", "BACKGROUND")
 
 
 @dataclass(frozen=True)
@@ -39,27 +44,41 @@ class DraftTask:
     part_count: int = 1
     has_continuation: bool = False
     analytical_notes: tuple[str, ...] = ()
+    covers: tuple[str, ...] = ()
 
 
 @dataclass
 class DraftRun:
     tasks: tuple[DraftTask, ...]
     source_ids: tuple[str, ...]
-    raw: dict[str, str] = field(default_factory=dict)
-    finished: dict[str, str] = field(default_factory=dict)
+    raw: dict[str, str | dict[str, str]] = field(default_factory=dict)
+    finished: dict[str, str | dict[str, str]] = field(default_factory=dict)
     error: str = ""
     patent_data: PatentData | None = None
     translated_table: tuple[list[str], list[list[str]]] | None = None
+    diagnostics: list[StageDiagnostic] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
         return len(self.finished) == len(self.tasks)
+
+    def text_health(self, sections: dict[str, str] | None = None):
+        return analyze_section_overlap(self.sections() if sections is None else sections)
+
+    def diagnostic_rows(self) -> list[dict[str, object]]:
+        return [diagnostic.to_row() for diagnostic in getattr(self, "diagnostics", ())]
 
     def sections(self) -> dict[str, str]:
         paragraphs = {}
         for task in self.tasks:
             if task.label in self.finished:
                 content = self.finished[task.label]
+                if task.covers:
+                    parts = _split_front_matter(content) if isinstance(content, str) else content
+                    for section in task.covers:
+                        if body := parts.get(section):
+                            paragraphs.setdefault(section, []).append(body)
+                    continue
                 if task.heading:
                     content = f"{task.heading}\n\n{content}"
                 paragraphs.setdefault(task.section, []).append(content)
@@ -69,18 +88,32 @@ class DraftRun:
 
     def advance(self, service, progress) -> None:
         self.error = ""
-        try:
-            self._prepare_table(service, progress)
-        except (YandexServiceError, ValueError) as error:
-            self.error = f"Таблица измерений: {error}"
-            return
+        if self.translated_table is None:
+            _reset_service_usage(service)
+            started = perf_counter()
+            status, validation = "error", "не выполнена"
+            try:
+                self._prepare_table(service, progress)
+                status, validation = "ok", self._validation_status()
+            except (YandexServiceError, ValueError) as error:
+                if isinstance(error, (InvalidJSONResponseError, ValueError)):
+                    validation = "ошибка проверки ответа"
+                self.error = f"Таблица измерений: {error}"
+            finally:
+                self._record_diagnostic(service, started, status, validation)
+            if status == "error":
+                return
         for task in self.tasks:
             if task.label in self.finished:
                 continue
+            _reset_service_usage(service)
+            started = perf_counter()
+            status, validation = "error", "не выполнена"
+            response = self.raw.get(task.label)
             try:
-                if task.label not in self.raw:
-                    self.raw[task.label] = _request(service, task, task.prompt, progress)
-                text = self._prepare(service, task, self.raw[task.label], progress)
+                if response is None:
+                    response = self.raw[task.label] = _request(service, task, task.prompt, progress)
+                text = self._prepare(service, task, response, progress)
                 if task.section == "SUMMARY" and len(text.split()) > SUMMARY_WORD_LIMIT:
                     logger.warning("%s: finish_reason=stop; too_long=%d words", task.label, len(text.split()))
                     progress("Summary превышает 200 слов. Повторяю только этот раздел.")
@@ -99,9 +132,60 @@ class DraftRun:
                         self.raw.pop(task.label)
                         raise ValueError(f"Summary содержит {number_of_words} слов. Максимум — 200.")
                 self.finished[task.label] = text
+                status, validation = "ok", self._validation_status(task)
             except (YandexServiceError, ValueError) as error:
+                if isinstance(error, (InvalidJSONResponseError, ValueError)):
+                    validation = "ошибка проверки ответа"
                 self.error = f"{task.label}: {error}"
+            finally:
+                self._record_diagnostic(service, started, status, validation, task, response)
+            if status == "error":
                 return
+
+    def _record_diagnostic(self, service, started, status, validation, task=None, response=None) -> None:
+        duration = perf_counter() - started
+        split = None
+        split_ok = None
+        json_result = "—"
+        if task and task.covers:
+            parts = _split_front_matter(response) if isinstance(response, str) else response or {}
+            split_ok = all(parts.get(section, "").strip() for section in task.covers)
+            if split_ok:
+                split = tuple((section, len(parts[section])) for section in task.covers)
+                json_result = "Оба раздела получены"
+            else:
+                json_result = "Два раздела не получены"
+        elif task and task.section == "CLAIMS":
+            json_result = "Объект обработан" if response is not None else "Объект не принят"
+        diagnostic = StageDiagnostic(
+            label=task.label if task else "Подготовка таблицы измерений",
+            section=task.section if task else "",
+            duration_seconds=duration,
+            usage=_service_usage(service),
+            split=split,
+            split_ok=split_ok,
+            validation=validation,
+            status=status,
+            json_result=json_result,
+        )
+        if not hasattr(self, "diagnostics"):
+            self.diagnostics = []
+        self.diagnostics.append(diagnostic)
+        logger.info("diagnostic: %s", diagnostic.to_text())
+
+    def _validation_status(self, task: DraftTask | None = None) -> str:
+        if not self.patent_data:
+            return "—"
+        report = build_validation(self.patent_data, self.sections() if task else None)
+        names = (task.covers or (task.section,)) if task else ()
+        issues = [issue for issue in report.issues if issue.section is None or issue.section in names]
+        errors = sum(issue.severity == "error" for issue in issues)
+        warnings = sum(issue.severity == "warning" for issue in issues)
+        if errors:
+            return f"ошибки: {errors}, предупреждения: {warnings}"
+        if warnings:
+            return f"предупреждения: {warnings}"
+        return "ok"
 
     def _prepare_table(self, service, progress) -> None:
         if self.translated_table is not None:
@@ -111,7 +195,9 @@ class DraftRun:
             service, {}, table, self.source_ids, progress_callback=progress,
         )
 
-    def _prepare(self, service, task, text, progress) -> str:
+    def _prepare(self, service, task, text, progress) -> str | dict[str, str]:
+        if task.covers:
+            return self._prepare_front_matter(service, task, text, progress)
         if task.analytical_notes:
             text = "\n\n".join(
                 part for part in (text.strip(), *task.analytical_notes) if part.strip()
@@ -126,13 +212,8 @@ class DraftRun:
             text = remove_unsupported_disclaimers(text, self.patent_data)
         if task.section == "EXAMPLES" and task.has_continuation:
             text = remove_false_synthesis_gap(text)
-        if task.section == "TECHNICAL FIELD" and self.patent_data:
-            missing = [target for target in self.patent_data.targets if not _mentions(text, target)]
-            if missing:
-                text = "\n\n".join(part for part in (
-                    text,
-                    f"The invention relates to compounds active against {', '.join(missing)}.",
-                ) if part.strip())
+        if task.section == "TECHNICAL FIELD":
+            text = self._with_technical_targets(text)
         if task.section == "SUMMARY" and self.patent_data:
             activity = render_summary_activity(self.patent_data)
             text = "\n\n".join(part for part in (text, activity) if part.strip())
@@ -153,19 +234,120 @@ class DraftRun:
                 raise
         return text
 
+    def _prepare_front_matter(self, service, task, response, progress) -> dict[str, str]:
+        parts = _split_front_matter(response) if isinstance(response, str) else response
+        for section in task.covers:
+            if not parts.get(section, "").strip():
+                self.raw.pop(task.label, None)
+                raise ValueError(f"Модель не вернула раздел {section}.")
+        draft, self.translated_table = prepare_english_document(
+            service, parts, self.translated_table or ([], []), self.source_ids,
+            progress_callback=progress, clean_sections=False,
+        )
+        technical = draft["TECHNICAL FIELD"]
+        if unsupported_disclaimers(technical, self.patent_data):
+            technical = remove_unsupported_disclaimers(technical, self.patent_data)
+        draft["TECHNICAL FIELD"] = self._with_technical_targets(technical)
+        if not draft["TECHNICAL FIELD"].strip():
+            self.raw.pop(task.label, None)
+            raise ValueError("Раздел TECHNICAL FIELD пуст после обработки.")
+        return draft
 
-def _request(service, task, prompt, progress) -> str:
-    generate = service.generate_json if task.section == "CLAIMS" else service.complete
+    def _with_technical_targets(self, text: str) -> str:
+        targets = self.patent_data.targets if self.patent_data else ()
+        missing = [target for target in targets if not _mentions(text, target)]
+        if not missing:
+            return text
+        statement = f"The invention relates to compounds active against {', '.join(missing)}."
+        return "\n\n".join(filter(str.strip, (text, statement)))
+
+
+def _reset_service_usage(service) -> None:
+    reset = getattr(service, "reset_usage_totals", None)
+    if callable(reset):
+        reset()
+
+
+def _service_usage(service) -> StageUsage | None:
+    snapshot = getattr(service, "usage_snapshot", None)
+    if not callable(snapshot):
+        return None
+    values = snapshot()
+    if not isinstance(values, dict):
+        return None
+    requests = values.get("requests")
+    if not isinstance(requests, int) or requests <= 0:
+        return None
+
+    def value(name: str) -> int | None:
+        item = values.get(name)
+        return item if isinstance(item, int) else None
+
+    return StageUsage(
+        prompt_tokens=value("prompt_tokens"),
+        completion_tokens=value("completion_tokens"),
+        reasoning_tokens=value("reasoning_tokens"),
+        total_tokens=value("total_tokens"),
+        requests=requests,
+    )
+
+
+def _request(service, task, prompt, progress) -> str | dict[str, str]:
+    json_task = task.section in {"CLAIMS", "FRONT MATTER"}
+    generate = service.generate_json if json_task else service.complete
+    if task.section == "FRONT MATTER":
+        generate = getattr(service, "generate_strict_json", generate)
     progress(f"Генерация {task.label}…")
     try:
-        result = generate(SYSTEM_PATENT_EXPERT, prompt, max_completion_tokens=task.limit, task=task.label)
+        result = generate(
+            SYSTEM_PATENT_EXPERT, prompt, max_completion_tokens=task.limit, task=task.label,
+        )
     except TruncatedResponseError:
         logger.warning("%s: finish_reason=length; retry_limit=%d", task.label, task.limit * 2)
         progress(f"{task.label}: ответ обрезался. Повторяю этот этап с большим лимитом.")
-        result = generate(SYSTEM_PATENT_EXPERT, prompt, max_completion_tokens=task.limit * 2, task=task.label)
+        result = generate(
+            SYSTEM_PATENT_EXPERT, prompt, max_completion_tokens=task.limit * 2, task=task.label,
+        )
     if task.section == "CLAIMS":
         return build_claims_text(result)
+    if task.section == "FRONT MATTER":
+        return _front_matter_sections(result)
     return clean_section_text(task.section, result)
+
+
+def _normalized_key(value: object) -> str:
+    return re.sub(r"[^a-z]", "", str(value).casefold())
+
+
+def _front_matter_sections(result) -> dict[str, str]:
+    if not isinstance(result, dict):
+        raise ValueError("Модель не вернула JSON с разделами TECHNICAL FIELD и BACKGROUND.")
+    values = {_normalized_key(key): value for key, value in result.items()}
+    expected_keys = {_normalized_key(section) for section in FRONT_MATTER_SECTIONS}
+    if len(values) != len(result) or values.keys() - expected_keys:
+        raise ValueError("JSON содержит дублирующиеся или лишние ключи FRONT MATTER.")
+    sections = {}
+    for section in FRONT_MATTER_SECTIONS:
+        value = values.get(_normalized_key(section))
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Модель не вернула раздел {section}.")
+        sections[section] = value.strip()
+    return sections
+
+
+def _split_front_matter(text: str) -> dict[str, str]:
+    headings = list(re.finditer(
+        r"(?im)^[ \t]*(TECHNICAL FIELD|BACKGROUND)[ \t\r]*$",
+        text,
+    ))
+    if not headings:
+        return {}
+    sections = {}
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        name = heading.group(1).upper()
+        sections[name] = text[heading.end():end].strip()
+    return sections
 
 
 def _mentions(text: str, value: str) -> bool:
@@ -381,13 +563,10 @@ def start_draft(compounds, synthesis, biology, markush_evidence, patent_data: Pa
         part for part in (f"The biological target is {targets}.", activity_context, biology_context) if part
     )
     tasks = [
-        DraftTask("TECHNICAL FIELD", "TECHNICAL FIELD",
-                  TECHNICAL_FIELD_PROMPT.format(
+        DraftTask("FRONT MATTER", "FRONT MATTER",
+                  FRONT_MATTER_PROMPT.format(
                       compounds_data=compound_list, target_data=targets, biology_data=context,
-                  ), 1000),
-        DraftTask("BACKGROUND", "BACKGROUND",
-                  BACKGROUND_PROMPT.format(biology_data=context) +
-                  "\nOnly use facts explicitly present. Omit unsupported prior-art or clinical claims.", 2000),
+                  ), 4000, covers=FRONT_MATTER_SECTIONS),
         DraftTask("SUMMARY", "SUMMARY",
                   SUMMARY_PROMPT.format(markush_info=markush_text, compounds_data=compound_list) +
                   "\nThe application inserts a separate activity paragraph with exact counts and ranges. "

@@ -19,6 +19,7 @@ from patent_data import (
     render_example_activity,
     render_markush_patent_text,
     render_summary_activity,
+    split_analytical_content,
 )
 from patent_draft import start_draft
 from patent_generator import PatentWorkflow
@@ -280,8 +281,12 @@ def test_actual_compound_7_note_is_complete_in_one_task():
     tasks = [task for task in run.tasks if task.note_source_id == "Compound 7"]
     assert len(tasks) == 1
     assert tasks[0].has_continuation
-    assert chunks[0].text in tasks[0].prompt
-    assert chunks[1].text in tasks[0].prompt
+    for chunk in chunks:
+        narrative, analytical = split_analytical_content(chunk.text)
+        assert narrative in tasks[0].prompt
+        for note in analytical:
+            assert note in tasks[0].analytical_notes
+            assert note not in tasks[0].prompt
 
 
 @pytest.mark.skipif(not HAS_SOURCE_DATA, reason="source data files are not present")
@@ -290,6 +295,8 @@ def test_markush_patent_text_and_docx_hide_internal_fields():
 
     description = render_markush_patent_text(data)
     assert "R1" in description
+    assert "R1 is selected from the group consisting of:" in description
+    assert any(value in description for value in data.markush_evidence["allowed_groups_per_position"]["R1"])
     assert not INTERNAL_FIELD_PATTERN.search(description)
 
     validation = build_validation(
@@ -308,6 +315,115 @@ def test_markush_patent_text_and_docx_hide_internal_fields():
     assert not INTERNAL_FIELD_PATTERN.search(text)
 
 
+@pytest.mark.skipif(not HAS_SYNTH_NOTE, reason="source synthesis note is not present")
+def test_actual_multi_part_notes_keep_all_source_stages_in_tasks():
+    structures = DataParser.parse_sdf(SDF.read_bytes())
+    records = DataParser.parse_tabular(XLSX.read_bytes(), XLSX.name)
+    compounds = PatentWorkflow.unify_compounds(structures, records)
+    activity = PatentWorkflow.build_activity_table(compounds)
+    report = analyse_markush(compounds, "")
+    synthesis = DataParser.parse_note(SYNTH_NOTE.read_bytes(), SYNTH_NOTE.name)
+    data = build_patent_data(
+        compounds, activity, synthesis, "", markush_report=report, records_count=len(records),
+    )
+
+    run = start_draft([], synthesis, "", {}, patent_data=data)
+    for source_id in ("2", "7", "8", "10", "11"):
+        chunks = [chunk for chunk in data.synthesis_notes if chunk.source_id == source_id]
+        tasks = [task for task in run.tasks if task.note_source_id == f"Compound {source_id}"]
+        assert len(tasks) == 1
+        for chunk in chunks:
+            narrative, analytical = split_analytical_content(chunk.text)
+            assert narrative in tasks[0].prompt
+            for note in analytical:
+                assert note in tasks[0].analytical_notes
+
+
+def test_synthesis_stages_and_analytical_data_are_preserved():
+    compounds = [{
+        "patent_id": "Compound 7",
+        "original_id": "7",
+        "smiles": "CCO",
+        "formula": "C2H6O",
+        "mw": 46.07,
+        "ambiguous_source_id": False,
+    }]
+    synthesis = (
+        "Compound 7\n\n"
+        "Stage one: the intermediate was obtained as a white solid. Yield 50%.\n\n"
+        "Stage two: the final product was obtained as a yellow oil. Yield 40%.\n\n"
+        "LC–MS: [M+H]⁺ 445,2. ¹H ЯМР (400 МГц, ДМСО-d₆): δ 9,24 (с, 1H)."
+    )
+    evidence = {"covered_compounds": ["Compound 7"]}
+    data = build_patent_data(
+        compounds, (["Compound", "Source ID"], [["Compound 7", "7"]]),
+        synthesis, "", markush_evidence=evidence, records_count=1,
+    )
+
+    run = start_draft([], synthesis, "", evidence, patent_data=data)
+    tasks = [task for task in run.tasks if task.note_source_id == "Compound 7"]
+    assert len(tasks) == 1
+    assert "Stage one" in tasks[0].prompt
+    assert "Stage two" in tasks[0].prompt
+    assert "LC–MS" not in tasks[0].prompt
+    assert any("LC–MS" in note for note in tasks[0].analytical_notes)
+
+    run.advance(FakeService(), lambda message: None)
+    assert run.error == ""
+
+    examples = run.sections()["EXAMPLES"]
+    assert "[M+H]" in examples
+    assert "445,2" in examples
+    assert "9,24" in examples
+
+
+@pytest.mark.skipif(not HAS_SYNTH_NOTE, reason="source synthesis note is not present")
+def test_actual_source_analytical_values_survive_in_examples():
+    structures = DataParser.parse_sdf(SDF.read_bytes())
+    records = DataParser.parse_tabular(XLSX.read_bytes(), XLSX.name)
+    compounds = PatentWorkflow.unify_compounds(structures, records)
+    activity = PatentWorkflow.build_activity_table(compounds)
+    report = analyse_markush(compounds, "")
+    synthesis = DataParser.parse_note(SYNTH_NOTE.read_bytes(), SYNTH_NOTE.name)
+    data = build_patent_data(
+        compounds, activity, synthesis, "", markush_report=report, records_count=len(records),
+    )
+
+    run = start_draft([], synthesis, "", {}, patent_data=data)
+    run.advance(FakeService(), lambda message: None)
+    assert run.error == ""
+    examples = run.sections()["EXAMPLES"]
+
+    analytical = [
+        note
+        for chunk in data.synthesis_notes
+        for note in split_analytical_content(chunk.text)[1]
+    ]
+    lc_ms = [note for note in analytical if "[M+H]" in note]
+    assert lc_ms
+    for note in lc_ms:
+        match = re.search(r"\[M\+H\][⁺+]?\s*([\d,]+)", note)
+        assert match is not None
+        assert match.group(1) in examples
+
+
+@pytest.mark.skipif(not HAS_SOURCE_DATA, reason="source data files are not present")
+def test_detailed_description_keeps_explicit_markush_definitions():
+    data, _ = _actual_data()
+    run = start_draft([], "", "", {}, patent_data=data)
+
+    run.advance(FakeService(), lambda message: None)
+
+    assert run.error == ""
+    detailed = run.sections()["DETAILED DESCRIPTION"]
+    assert "R1 is selected from the group consisting of:" in detailed
+    assert any(
+        value in detailed
+        for value in data.markush_evidence["allowed_groups_per_position"]["R1"]
+    )
+    assert not INTERNAL_FIELD_PATTERN.search(detailed)
+
+
 def test_draft_injects_activity_and_target_after_fake_generation():
     data = _synthetic_data()
     evidence = {"covered_compounds": ["Compound 1", "Compound 2", "Compound 3"]}
@@ -320,7 +436,9 @@ def test_draft_injects_activity_and_target_after_fake_generation():
     assert "USP1" in draft["TECHNICAL FIELD"]
     assert "18.7 nM" in draft["SUMMARY"]
     assert "Compound 1, 18.7 nM" in draft["DETAILED DESCRIPTION"]
-    assert "Biological Activity" in draft["EXAMPLES"]
+    assert "Biological Activity" in draft["DETAILED DESCRIPTION"]
+    assert "Biological Activity" not in draft["EXAMPLES"]
+    assert "18.7 nM" not in draft["EXAMPLES"]
     report = build_validation(data, draft)
     assert report.ok, report.to_text()
 

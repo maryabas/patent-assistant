@@ -48,6 +48,9 @@ INTERNAL_FIELD_PATTERN = re.compile(
     r"excluded[_ ]compounds|observed[_ ]combination[_ ]count|scope[_ ]combination[_ ]count)\b",
     re.IGNORECASE,
 )
+ANALYTICAL_MARKER = re.compile(
+    r"(?i)(?:LC\s*[\-–−]\s*MS|LCMS|\[M\s*\+\s*H\]|MS\s*\((?:ESI|APCI)|HRMS|(?<!\w)NMR(?!\w)|ЯМР)"
+)
 
 
 @dataclass(frozen=True)
@@ -239,6 +242,30 @@ def split_note_parts(text: str):
                 point = boundary
         yield text[:point].strip()
         text = text[point:].lstrip()
+
+
+def split_analytical_content(text: str) -> tuple[str, tuple[str, ...]]:
+    """Separate reported analytical characterization from the synthetic narrative.
+
+    The narrative keeps every stage, reagent, quantity, condition and yield. The
+    analytical sentences are rendered separately so that the language model cannot
+    silently drop LC-MS, [M+H]+ or NMR values while shortening an example.
+    """
+    narrative = []
+    analytical = []
+    for paragraph in text.split("\n\n"):
+        kept = []
+        for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            if ANALYTICAL_MARKER.search(sentence):
+                analytical.append(sentence)
+            else:
+                kept.append(sentence)
+        if kept:
+            narrative.append(" ".join(kept))
+    return "\n\n".join(narrative).strip(), tuple(dict.fromkeys(analytical))
 
 
 def split_synthesis_note(synthesis: str):
@@ -508,7 +535,12 @@ def render_technical_field_context(data: PatentData) -> str:
 
 
 def render_markush_patent_text(data: PatentData) -> str:
-    """Render Markush scope for the patent text without internal JSON field names."""
+    """Render the Markush scope with explicit substituent definitions.
+
+    Internal bookkeeping field names are not exposed. The actual substituent
+    groups, including the source SMILES definitions, are listed so that the
+    Detailed Description always defines every variable position explicitly.
+    """
     evidence = data.markush_evidence or {}
     allowed = evidence.get("allowed_groups_per_position") or {}
     positions = list(allowed)
@@ -522,11 +554,38 @@ def render_markush_patent_text(data: PatentData) -> str:
         lines.append(
             "In the selected scope, each position independently uses the groups defined for that position."
         )
+        for position in positions:
+            values = [str(value) for value in allowed.get(position) or () if str(value).strip()]
+            if values:
+                lines.append(f"{position} is selected from the group consisting of: " + "; ".join(values) + ".")
     else:
         lines.append(
             "In the selected scope, the allowed substitution patterns are limited to those "
             "supported by the source compounds."
         )
+        observed = evidence.get("observed_combinations") or ()
+        if len(positions) == 1 and observed:
+            position = positions[0]
+            values = [str(item.get(position)) for item in observed if item.get(position)]
+            values = list(dict.fromkeys(values))
+            if values:
+                lines.append(f"{position} is selected from the group consisting of: " + "; ".join(values) + ".")
+        elif observed:
+            for number, combination in enumerate(observed, start=1):
+                definition = "; ".join(
+                    f"{position} = {combination.get(position)}"
+                    for position in positions
+                    if combination.get(position)
+                )
+                if definition:
+                    lines.append(f"Combination {number}: {definition}.")
+        else:
+            for position in positions:
+                values = [str(value) for value in allowed.get(position) or () if str(value).strip()]
+                if values:
+                    lines.append(
+                        f"{position} is selected from the group consisting of: " + "; ".join(values) + "."
+                    )
     lines.append("The individual groups at each position are defined by the selected Markush scope.")
     return "\n\n".join(lines)
 

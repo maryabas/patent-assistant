@@ -240,6 +240,13 @@ class PatentData:
     unresolved_measurements: tuple[Measurement, ...] = ()
     input_files: tuple[tuple[str, SourceRef], ...] = ()
     synthesis_schemes: tuple[SynthesisScheme, ...] = ()
+    include_source_ids: bool = True
+    control_activity: ActivityTable = field(default_factory=lambda: ([], []))
+    control_structures: tuple[tuple[str, str, str], ...] = ()
+    disclosure_guard: object | None = None
+    drafting_instructions: str = ""
+    claim_instructions: str = ""
+    include_claim_subfamilies: bool = True
 
     def compound(self, patent_id: str) -> CompoundData | None:
         return next((item for item in self.compounds if item.patent_id == patent_id), None)
@@ -686,6 +693,8 @@ def render_markush_patent_text(data: PatentData) -> str:
     Detailed Description always defines every variable position explicitly.
     """
     evidence = data.markush_evidence or {}
+    if evidence.get("single_structure"):
+        return f"Formula (I) depicts the verified structure of {evidence['single_structure']}."
     if formulas := evidence.get("formulas"):
         from patent_claims import grouped_assignments, grouped_formula_text
 

@@ -65,6 +65,23 @@ class MarkushReport:
         }
 
 
+@dataclass(frozen=True)
+class FixedStructureReport:
+    """Verified scope for a single record, with no variable positions."""
+
+    patent_id: str
+    core_smiles: str
+
+    def model_data(self, variant: str) -> dict:
+        if variant != "narrow":
+            raise ValueError("Для отдельной структуры доступен только подтверждённый охват.")
+        return {
+            "formula": "Formula (I)", "single_structure": self.patent_id,
+            "core_smiles_with_numbered_attachment_atoms": self.core_smiles, "scope": variant,
+            "covered_compounds": [self.patent_id],
+        }
+
+
 def _propose_core(molecules) -> str:
     params = rdFMCS.MCSParameters()
     params.Timeout = 6

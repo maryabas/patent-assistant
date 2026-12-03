@@ -13,7 +13,7 @@ from rdkit import Chem
 from rdkit.Chem import rdDepictor
 from rdkit.Chem.Draw import rdMolDraw2D
 
-from document_language import CYRILLIC, require_english_export
+from document_language import CYRILLIC, identifier_pattern, require_english_export
 from patent_claims import grouped_assignments, parse_claims_text
 from patent_notation import add_latex, add_notation, notation_blocks
 from patent_schemes import SCHEME_MARKER, scheme_positions
@@ -48,10 +48,15 @@ def export_patent_docx(
             compounds = list(patent_data.in_scope())
         if markush is None:
             markush = patent_data.markush_evidence
+    exempt_ids = None
     if english_only:
-        source_ids = (compound["original_id"] if isinstance(compound, dict) else compound.source_id
-                      for compound in compounds or ())
-        require_english_export(draft_sections, activity_table or ([], []), title, source_ids)
+        source_ids = tuple(compound["original_id"] if isinstance(compound, dict) else compound.source_id
+                           for compound in compounds or ())
+        permit_ids = bool(patent_data and patent_data.disclosure_guard is not None and patent_data.include_source_ids)
+        if permit_ids:
+            source_ids += tuple(row[1] for row in patent_data.control_activity[1])
+            exempt_ids = identifier_pattern(source_ids)
+        require_english_export(draft_sections, activity_table or ([], []), title, source_ids, permit_ids=permit_ids)
     schemes = {scheme.marker: scheme for scheme in getattr(patent_data, "synthesis_schemes", ())}
     markers = [marker for _, marker in scheme_positions(draft_sections.get("EXAMPLES", ""))]
     if len(set(markers)) != len(markers) or any(marker not in schemes for marker in markers):
@@ -126,12 +131,30 @@ def export_patent_docx(
                 add_notation(document.add_paragraph(), text,
                              markush=bool(markush) and heading == "DETAILED DESCRIPTION")
         if heading == "EXAMPLES":
+            configured = patent_data is not None and patent_data.disclosure_guard is not None
+            include_ids = patent_data is None or patent_data.include_source_ids
             if activity_table and activity_table[1]:
-                _add_results(document, activity_table, patent_data.activity_legend if patent_data else ())
+                _add_results(document, activity_table, patent_data.activity_legend if patent_data else (),
+                             include_ids=include_ids, configured=configured)
+            if patent_data is not None and patent_data.control_activity[1]:
+                _add_results(document, patent_data.control_activity, include_ids=include_ids,
+                             configured=configured, title="Control Samples")
             if compounds:
-                _add_structures(document, compounds)
-    if english_only and any(CYRILLIC.search(text) for text in document.element.body.xpath(".//w:t/text()")):
-        raise ValueError("В добавленном при экспорте тексте осталась кириллица. Проверьте таблицы и подписи.")
+                _add_structures(document, compounds, include_ids=include_ids)
+            if patent_data is not None and patent_data.control_structures:
+                document.add_heading("Control Structures", level=2)
+                for label, source_id, smiles in patent_data.control_structures:
+                    molecule = Chem.MolFromSmiles(smiles)
+                    if molecule is not None:
+                        caption = f"{label} (source ID {source_id})" if include_ids else label
+                        _add_molecule_picture(document, molecule, caption)
+    if patent_data is not None and patent_data.disclosure_guard is not None:
+        patent_data.disclosure_guard.validate(draft_sections)
+    if english_only:
+        for paragraph in document.element.body.xpath(".//w:p"):
+            text = "".join(paragraph.xpath(".//w:t/text()"))
+            if CYRILLIC.search(exempt_ids.sub("", text) if exempt_ids else text):
+                raise ValueError("В добавленном при экспорте тексте осталась кириллица. Проверьте таблицы и подписи.")
     document.save(target)
 
 
@@ -260,18 +283,24 @@ def _add_claims(document, bodies: list[str], pictures=None, *, markush=True):
         num.get_or_add_numId().val = num_id
 
 
-def _add_results(document, activity_table: ActivityTable, legend=()):
+def _add_results(document, activity_table: ActivityTable, legend=(), *,
+                 include_ids=True, configured=False, title="Experimental Results"):
     columns, rows = activity_table
-    document.add_heading("Experimental Results", level=2)
-    document.add_paragraph("An em dash indicates that no verified value is available for that compound and assay.")
+    if not include_ids:
+        columns = columns[:1] + columns[2:]
+        rows = [row[:1] + row[2:] for row in rows]
+    document.add_heading(title, level=2)
+    document.add_paragraph("An em dash or an empty cell indicates that no verified value is reported."
+                           if configured else
+                           "An em dash indicates that no verified value is available for that compound and assay.")
     if any(column.endswith(" (category)") for column in columns):
         document.add_paragraph("Reported categories are reproduced from source records.")
     if legend:
-        document.add_paragraph("User-defined activity categories")
+        document.add_paragraph("Experimental result presentation rules")
         for rule in legend:
             add_notation(document.add_paragraph(), rule)
         document.add_paragraph("An interval or bound is classified only when it fits entirely within one category.")
-    _add_table(document, columns, display_activity_rows(rows))
+    _add_table(document, columns, rows if configured else display_activity_rows(rows))
 
 
 def _add_markush_tables(document, formula):
@@ -317,13 +346,13 @@ def _add_table(document, columns, rows, *, markush=False):
                 paragraph.add_run(value)
 
 
-def _add_structures(document, compounds: list):
+def _add_structures(document, compounds: list, *, include_ids=True):
     document.add_heading("Chemical Structures from the SDF", level=2)
     for number, compound in enumerate(compounds, start=1):
         patent_id = compound["patent_id"] if isinstance(compound, dict) else compound.patent_id
         source_id = compound["original_id"] if isinstance(compound, dict) else compound.source_id
         smiles = compound["smiles"] if isinstance(compound, dict) else compound.smiles
-        caption = f"Figure {number}. {patent_id} (source ID {source_id})"
+        caption = f"Figure {number}. {patent_id}" + (f" (source ID {source_id})" if include_ids else "")
         molecule = Chem.MolFromSmiles(smiles)
         if molecule is not None:
             _add_molecule_picture(document, molecule, caption)
@@ -332,7 +361,10 @@ def _add_structures(document, compounds: list):
 def _add_formula(document, report, patent_data=None, content=""):
     document.add_heading("Formula (I)", level=2)
     picture = draw_scaffold(report["core_smiles_with_numbered_attachment_atoms"])
-    _insert_picture(document, picture, "Formula (I). Source scaffold and attachment positions.")
+    caption = "Formula (I). Verified compound structure." if report.get("single_structure") else (
+        "Formula (I). Source scaffold and attachment positions."
+    )
+    _insert_picture(document, picture, caption)
     if patent_data is not None:
         from patent_data import render_markush_patent_text
         description = render_markush_patent_text(patent_data)

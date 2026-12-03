@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import logging
 import re
@@ -56,6 +56,7 @@ class DraftRun:
     patent_data: PatentData | None = None
     translated_table: tuple[list[str], list[list[str]]] | None = None
     diagnostics: list[StageDiagnostic] = field(default_factory=list)
+    translated_controls: tuple[list[str], list[list[str]]] | None = None
 
     @property
     def complete(self) -> bool:
@@ -87,7 +88,10 @@ class DraftRun:
 
     def advance(self, service, progress) -> None:
         self.error = ""
-        if self.translated_table is None:
+        if self.translated_table is None or (
+            getattr(self.patent_data, "control_activity", ([], []))[1]
+            and getattr(self, "translated_controls", None) is None
+        ):
             _reset_service_usage(service)
             started = perf_counter()
             status, validation = "error", "не выполнена"
@@ -123,6 +127,14 @@ class DraftRun:
                         task.verified_text or _request(service, task, prompt, progress)
                     )
                 text = self._prepare(service, task, response, progress)
+                guard = getattr(self.patent_data, "disclosure_guard", None)
+                if guard:
+                    try:
+                        guard.validate(text if isinstance(text, dict) else {task.section: text})
+                    except ValueError:
+                        if not task.verified_text:
+                            self.raw.pop(task.label, None)
+                        raise
                 self.finished[task.label] = text
                 status, validation = "ok", self._validation_status(task)
             except (YandexServiceError, ValueError) as error:
@@ -181,12 +193,16 @@ class DraftRun:
         return "ok"
 
     def _prepare_table(self, service, progress) -> None:
-        if self.translated_table is not None:
-            return
-        table = self.patent_data.activity_table if self.patent_data else ([], [])
-        _, self.translated_table = prepare_english_document(
-            service, {}, table, self.source_ids, progress_callback=progress,
-        )
+        if self.translated_table is None:
+            table = self.patent_data.activity_table if self.patent_data else ([], [])
+            _, self.translated_table = prepare_english_document(
+                service, {}, table, self.source_ids, progress_callback=progress,
+            )
+        if getattr(self, "translated_controls", None) is None:
+            table = getattr(self.patent_data, "control_activity", ([], []))
+            _, self.translated_controls = prepare_english_document(
+                service, {}, table, self.source_ids, progress_callback=progress,
+            )
 
     def _prepare(self, service, task, text, progress) -> str | dict[str, str]:
         if task.covers:
@@ -368,7 +384,7 @@ def _compound_context(data: PatentData) -> str:
         [
             {
                 "patent_id": compound.patent_id,
-                "original_id": compound.source_id,
+                **({"original_id": compound.source_id} if data.include_source_ids else {}),
                 "smiles": compound.smiles,
                 "formula": compound.formula,
                 "documented_assays": list(dict.fromkeys(item.assay_label for item in compound.measurements
@@ -565,7 +581,16 @@ def start_draft(compounds, synthesis, biology, markush_evidence, patent_data: Pa
         part for part in (f"The biological target is {targets}.", activity_context, biology_context) if part
     )
     grouped_summary = grouped_structure_summary(scope_data)
-    structural_claims = build_structural_claims_text(scope_data) if patent_data.markush is not None else ""
+    claim_evidence = scope_data if patent_data.include_claim_subfamilies else {
+        **scope_data, "structural_subfamilies": (),
+    }
+    structural_claims = build_structural_claims_text(claim_evidence) if patent_data.markush is not None else ""
+    directions = patent_data.drafting_instructions.strip()
+    claim_directions = patent_data.claim_instructions.strip()
+    examples = tuple(_example_tasks(patent_data, concise=concise))
+    if not examples and patent_data.disclosure_guard is not None:
+        examples = (DraftTask("EXAMPLES", "EXAMPLES", "", 0,
+                              verified_text="The structures of the disclosed compounds are provided below."),)
     tasks = [
         DraftTask("FRONT MATTER", "FRONT MATTER",
                   FRONT_MATTER_PROMPT.format(
@@ -576,7 +601,7 @@ def start_draft(compounds, synthesis, biology, markush_evidence, patent_data: Pa
                       markush_info=markush_text, compounds_data=compound_list,
                       activity_data=activity_context,
                   ), 6000, verified_text=markush_text if grouped_summary else ""),
-        *_example_tasks(patent_data, concise=concise),
+        *examples,
         DraftTask("CLAIMS", "CLAIMS",
                   CLAIMS_PROMPT.format(markush_info=scope, compounds_data=compound_list), 6000,
                   verified_text=structural_claims),
@@ -584,6 +609,13 @@ def start_draft(compounds, synthesis, biology, markush_evidence, patent_data: Pa
                   SUMMARY_PROMPT.format(markush_info=markush_text, compounds_data=compound_list),
                   4000, verified_text=grouped_summary),
     ]
+    if directions or claim_directions:
+        tasks = [
+            replace(task, prompt=task.prompt + "\n\nConfirmed drafting preferences, subject to the supplied evidence:\n"
+                    + "\n".join(filter(None, (directions, claim_directions if task.section == "CLAIMS" else ""))))
+            if task.prompt and not task.verified_text and (directions or task.section == "CLAIMS") else task
+            for task in tasks
+        ]
     return DraftRun(
         tuple(tasks), tuple(compound.source_id for compound in patent_data.compounds),
         patent_data=patent_data,

@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from io import BytesIO, StringIO
+from pathlib import Path
 from zipfile import ZipFile
 
 from docx import Document
@@ -54,6 +55,122 @@ def note(name, title, *paragraphs):
 
 def csv_upload(name, rows):
     return Upload(name, rows.encode())
+
+
+@pytest.mark.parametrize("valid_note", [True, False])
+def test_manager_note_does_not_block_manual_drafting(valid_note, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    def unexpected_api_call(*args, **kwargs):
+        pytest.fail("Checking documents must work without the API")
+
+    monkeypatch.setattr("patent_cases.available_cases", lambda: ())
+    monkeypatch.setattr("llm_service.YandexQwenService", unexpected_api_call)
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=20).run()
+    if not hasattr(app, "file_uploader"):
+        pytest.skip("This Streamlit version cannot simulate file uploads")
+    uploaded_note = (note("requirements.docx", "Записка", "A-1: проверить обоснование.")
+                     if valid_note else Upload("requirements.docx", b"Invalid DOCX"))
+    inputs = {
+        "Химические структуры": sdf("series.sdf", [("A-1", "CCO")]),
+        "Экспериментальные результаты": csv_upload("results.csv", "Sample,Target IC50 [nM]\nA-1,15\n"),
+        "Записка руководителя проекта": uploaded_note,
+    }
+    for widget in app.file_uploader:
+        if upload := inputs.get(widget.label):
+            widget.set_value((upload.name, upload.content, "application/octet-stream"))
+    app.run()
+    next(button for button in app.button if button.label == "Проверить файлы").click().run()
+
+    assert not app.exception
+    assert "inputs" in app.session_state
+    assert not app.session_state["extended_intake"]
+    reviewed = app.session_state["source_review"]
+    assert reviewed.validation.stats["matched_rows"] == 1
+    assert [issue.code for issue in reviewed.validation.issues] == (
+        [] if valid_note else ["unreadable_requirements"]
+    )
+    assert any(expander.label == "Записка руководителя" for expander in app.expander) == valid_note
+
+
+@pytest.mark.parametrize("size", [1, 15, 32, 50])
+def test_project_sizes_and_independent_document_limit(size):
+    entries = [(f"A-{i}", "CCO") for i in range(1, size + 1)]
+    structure = sdf("series.sdf", entries)
+    documents = [note(f"{identity}.docx", identity, f"Procedure for {identity}.")
+                 for identity, _ in entries[:40]]
+    if size == 1:
+        documents += [note(f"protocol-{i}.docx", "A-1", f"Independent record {i}.") for i in range(39)]
+    original = review_materials(structures=[structure], syntheses=documents, compound_limit=50)
+    reordered = review_materials(structures=[structure], syntheses=documents[::-1], compound_limit=50)
+    assert original == reordered
+    assert len(original.compounds) == size
+    assert original.validation.stats["synthesis"] == len(documents)
+    assert sum(n.kind == "synthesis" for c in original.compounds for n in c.source_notes) == len(documents)
+
+
+def test_compound_limit_rejects_excess_without_truncating():
+    structure = sdf("over.sdf", [(f"A-{i}", "CCO") for i in range(51)])
+    with pytest.raises(ValueError, match="51 соединений.*50"):
+        review_materials(structures=[structure], compound_limit=50)
+
+
+def test_method_document_results_and_table_results_keep_separate_sources():
+    structure = sdf("series.sdf", [("A-01", "CCO")])
+    method = note("method.docx", "Study", "| Compound ID | Target IC50 nM |",
+                  "| --- | --- |", "| A-01 | 42 |")
+    report = review_materials(structures=[structure], biology=[method])
+    assert [(m.value, m.source.file) for m in report.compounds[0].measurements] == [("42", "method.docx")]
+    results = csv_upload("assay.csv", "Sample,Target IC50 [nM]\nA-01,31\n")
+    report = review_materials(structures=[structure], results=[results], biology=[method])
+    assert {m.status for m in report.compounds[0].measurements} == {"conflict"}
+    assert {m.source.file for m in report.compounds[0].measurements} == {"method.docx", "assay.csv"}
+
+
+def test_switch_projects_clears_review_disclosure_approval_and_draft(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    def unexpected_api_call(*args, **kwargs):
+        pytest.fail("Checking documents must work without the API")
+
+    monkeypatch.setattr("llm_service.YandexQwenService", unexpected_api_call)
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=20).run()
+    if not hasattr(app, "file_uploader"):
+        pytest.skip("This Streamlit version cannot simulate file uploads")
+
+    def set_upload(label, item):
+        widget = next(w for w in app.file_uploader if w.label == label)
+        widget.set_value((item.name, item.content, "application/octet-stream") if item else None)
+
+    def check_files():
+        app.run()
+        next(button for button in app.button if button.label == "Проверить файлы").click().run()
+        assert not app.exception
+
+    set_upload("Химические структуры", sdf("first.sdf", [("A-01", "CCO")]))
+    set_upload("Экспериментальные результаты", csv_upload("first.csv", "Sample,Target IC50 [nM]\nA-01,11\n"))
+    set_upload("Записка руководителя проекта", note("first.docx", "Instructions", "Include internal IDs."))
+    check_files()
+    assert next(c for c in app.checkbox if c.label == "Показывать исходные идентификаторы в заявке").value
+    next(b for b in app.button if b.label == "Рассчитать варианты Маркуша").click().run()
+    approval = next(c for c in app.checkbox if c.label.startswith("Подтверждаю каркас"))
+    approval.check().run()
+    app.session_state["source_downloads"] = (b"old docx", b"old pdf")
+    app.session_state["draft_run"] = "previous project"
+    app.session_state["structure_groups"] = "previous group"
+
+    set_upload("Химические структуры", sdf("second.sdf", [("B-01", "CCCl"), ("B-02", "CCBr")]))
+    set_upload("Экспериментальные результаты", None)
+    set_upload("Записка руководителя проекта", None)
+    app.run()
+    assert not app.exception and "source_review" not in app.session_state
+    for key in ("draft_run", "source_downloads", "structure_groups", "markush_report", approval.key):
+        assert key not in app.session_state
+    check_files()
+    assert [c.source_id for c in app.session_state["source_review"].compounds] == ["B-01", "B-02"]
+    assert not any(n.kind == "requirements" for n in app.session_state["source_review"].source_notes)
+    assert not next(c for c in app.checkbox if c.label == "Показывать исходные идентификаторы в заявке").value
+    assert not any(w.label == "Набор материалов" for w in app.selectbox)
 
 
 def test_multifile_review_keeps_provenance_and_does_not_infer_missing_values():

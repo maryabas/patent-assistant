@@ -53,8 +53,8 @@ def reference_groups(compounds: list[dict[str, Any]]) -> tuple[StructureGroup, .
     return ()
 
 
-def propose_groups(compounds: list[dict[str, Any]]) -> tuple[str, tuple[StructureGroup, ...]]:
-    if groups := reference_groups(compounds):
+def propose_groups(compounds: list[dict[str, Any]], *, use_reference=True) -> tuple[str, tuple[StructureGroup, ...]]:
+    if use_reference and (groups := reference_groups(compounds)):
         return "Материалы химиков · ISM / USP1", groups
     molecules = [Chem.MolFromSmiles(c["smiles"]) for c in compounds]
     clusters = automatic_groups(molecules)

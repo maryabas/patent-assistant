@@ -80,6 +80,50 @@ def test_synthesis_translation_rejects_changed_source_facts(translation, problem
         prepare_english_document(Changed(), {"EXAMPLES": "Выход 20 г. Ион [M+H]⁺."}, ([], []), ())
 
 
+def test_resume_accepts_equivalent_decimal_and_range_notation():
+    class Translation:
+        def __init__(self):
+            self.calls = 0
+
+        def generate_json(self, system, prompt, **kwargs):
+            self.calls += 1
+            batch = json.loads(prompt)
+            assert list(batch.values()) == ["Получили ≥150,00 mg. Диапазон −2,50–−1,25."]
+            amount = "150.01" if self.calls == 1 else "150.0"
+            return {key: f"Yield >={amount} mg. Range -2.5 - -1.25." for key in batch}
+
+    finished = DraftTask("BACKGROUND", "Background", "", 0)
+    example = DraftTask("EXAMPLES", "EXAMPLE 1", "", 0, source_synthesis=True,
+                        verified_text="Procedure.\n\nПолучили ≥150,00 мг. Диапазон −2,50–−1,25.")
+    run = DraftRun((finished, example), (), finished={finished.label: "Saved background."})
+    service = Translation()
+
+    run.advance(service, lambda _: None)
+    assert "EXAMPLES, абзац 2" in run.error
+    assert run.finished == {finished.label: "Saved background."}
+
+    run.advance(service, lambda _: None)
+    assert run.complete, run.error
+    assert run.finished[finished.label] == "Saved background."
+    assert ">=150.0 mg. Range -2.5 - -1.25." in run.finished[example.label]
+    assert service.calls == 2
+
+
+@pytest.mark.parametrize("original, translated", [
+    ("Значение ≤0,50.", "Value <0.5."),
+    ("Значение −0,50.", "Value 0.5."),
+    ("Диапазон 2,05–2,02.", "Values 2.05, 2.02."),
+    ("Образец 1,2-дихлорбензол.", "Sample 1.2-dichlorobenzene."),
+])
+def test_numeric_format_normalization_rejects_real_differences(original, translated):
+    class Changed:
+        def generate_json(self, system, prompt, **kwargs):
+            return {key: translated for key in json.loads(prompt)}
+
+    with pytest.raises(YandexServiceError, match="числа или математические знаки"):
+        prepare_english_document(Changed(), {"EXAMPLES": original}, ([], []), ())
+
+
 def test_english_export_checks_table_cells_and_preserves_raw_source_download():
     table = (["Compound", "Source ID", "Result"], [["Compound 1", "1", "нет данных"]])
     with pytest.raises(ValueError, match="строка таблицы 1"):

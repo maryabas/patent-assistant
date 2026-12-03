@@ -30,7 +30,10 @@ def build_validation(data: PatentData, sections: dict[str, str] | None = None, *
         issues.extend(_validate_sections(data, sections))
 
     if complete:
-        for section in ("SUMMARY", "DETAILED DESCRIPTION", "EXAMPLES", "CLAIMS"):
+        required = ("SUMMARY", "DETAILED DESCRIPTION", "EXAMPLES", "CLAIMS")
+        if data.disclosure_guard is not None:
+            required = ("TECHNICAL FIELD", "BACKGROUND", *required)
+        for section in required:
             if not (sections or {}).get(section, "").strip():
                 if section == "EXAMPLES" and table_rows:
                     continue

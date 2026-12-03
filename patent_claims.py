@@ -71,6 +71,8 @@ def parse_claims_text(text: str) -> list[str]:
 
 def build_structural_claims_text(evidence: dict) -> str:
     """Use only the selected scaffold, R groups and observed structural subsets."""
+    if evidence.get("single_structure"):
+        return "1. A compound having the structure shown in Formula (I)."
     if formulas := evidence.get("formulas"):
         text = "\n\n".join(
             f"{number}. A compound of {formula['name']}. {grouped_formula_text(formula)}\n"

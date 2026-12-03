@@ -23,10 +23,12 @@ from patent_data import (
     SourceRef, ValidationIssue, ValidationReport, _build_assays, parse_assay_label,
 )
 from patent_schemes import SCHEME_MARKER
+from source_review import _note_result_rows
 
 
 ID_HEADERS = tuple(map(normalize_label, COMPOUND_ID_HEADERS))
 META_HEADERS = {"smiles", "canonical smiles", "formula", "molecular formula", "mw", "mw calc",
+                "молекулярная формула", "брутто формула",
                 "molecular weight", "clog p", "name", "название", "номер", "пример", "example",
                 "chemical structure", "структура", "химическая структура"}
 METHOD_SHEETS = {"записи", "методика", "методики", "notes", "protocol", "protocols", "methods", "method"}
@@ -311,11 +313,12 @@ def _synthesis_heading(text, known_ids):
 
 def _document_notes(blocks, file, kind, known_ids):
     text = "\n".join(block.text for block in blocks)
-    study = (_study(text) or _study(file.file)) if kind in {"biology", "method"} else ""
+    study = (_study(text) or _study(file.file)) if kind in {"biology", "method", "analytical_method"} else ""
     original_id = _synthesis_heading(Path(file.file).stem, known_ids) if kind == "synthesis" else ""
     first_heading = _synthesis_heading(blocks[0].text, known_ids) if blocks and kind == "synthesis" else ""
     issues = []
-    if first_heading and original_id and normalize_source_id(first_heading) != normalize_source_id(original_id):
+    if (first_heading and original_id and normalize_source_id(first_heading) != normalize_source_id(original_id)
+            and (normalize_source_id(original_id) in known_ids or normalize_source_id(first_heading) not in known_ids)):
         issues.append(_issue("ambiguous_synthesis_id",
                              f"Код файла {original_id} отличается от заголовка {first_heading}. Запись оставлена без связи.",
                              file))
@@ -356,6 +359,29 @@ def _document_notes(blocks, file, kind, known_ids):
                 block_kind = "analogy"
         notes.append(SourceNote(block_kind, source, block.text, block_study))
     return notes, issues
+
+
+def _document_results(notes):
+    """Keep explicitly labelled assay tables in protocols with their coordinates."""
+    records = [(line, note, number) for note in notes for number, line in enumerate(note.text.splitlines(), 1)]
+    headers = ()
+    for line_index, identity, mapped in _note_result_rows([line for line, _, _ in records]):
+        line, note, row = records[line_index]
+        line = line.strip()
+        split = line.strip("|").split("|") if line.startswith("|") else line.split("\t")
+        source_id, *cells = (cell.strip() for cell in split)
+        if not identity:
+            if cells and any(cell.strip("-: ") for cell in cells):
+                headers = tuple(parse_assay_label(cell) for cell in cells)
+            continue
+        for index, ((target, parameter, unit), cell) in enumerate(mapped, start=1):
+            if not parameter or not unit:
+                continue
+            label = headers[index - 1].target if index <= len(headers) else ""
+            study = _study(label) or label or target or note.study
+            source = replace(note.source, original_id=source_id, row=row,
+                             cell=get_column_letter(index + 1), section=f"{study} {parameter}")
+            yield _make_measurement(study, parameter, unit, cell, source), "", ""
 
 
 def _analytical_measurements(note, compound_id):
@@ -421,11 +447,13 @@ def _file_inputs(files):
             yield kind, SourceRef(name, file_id=sha256(data).hexdigest()), data
 
 
-def review_materials(*, structures, results=(), syntheses=(), biology=(), methods=(), requirements=()):
+def review_materials(*, structures, results=(), syntheses=(), biology=(), methods=(), requirements=(),
+                     analytical_methods=(), compound_limit=None):
     """Build the same PatentData model with source observations for internal review."""
     files = list(_file_inputs((
         ("structure", structures), ("results", results), ("synthesis", syntheses),
-        ("biology", biology), ("method", methods), ("requirements", requirements),
+        ("biology", biology), ("method", methods), ("analytical_method", analytical_methods),
+        ("requirements", requirements),
     )))
     parsed, issues = [], []
     control_structures = defaultdict(list)
@@ -453,6 +481,10 @@ def review_materials(*, structures, results=(), syntheses=(), biology=(), method
                 control_structures[normalize_source_id(identity)].append((record["smiles"], source))
             else:
                 parsed.append((record, source))
+
+    if compound_limit is not None and len(parsed) > compound_limit:
+        raise ValueError(f"В файлах {len(parsed)} соединений. Текущий предел — {compound_limit}. "
+                         "Уменьшите набор или измените предел загрузки.")
 
     by_id, by_structure = defaultdict(list), defaultdict(list)
     for index, (record, source) in enumerate(parsed):
@@ -486,10 +518,15 @@ def review_materials(*, structures, results=(), syntheses=(), biology=(), method
                         synthesis_schemes = schemes
                 else:
                     blocks = DataParser.note_blocks(content, file.file)
+                    if kind == "requirements" and not blocks:
+                        raise ValueError("В записке руководителя нет читаемого текста.")
                 notes, findings = _document_notes(blocks, file, kind, by_id)
+                if kind in {"biology", "method", "analytical_method"}:
+                    observations.extend(_document_results(notes))
                 findings.extend(diagram_findings)
         except (ValueError, BadZipFile, csv.Error, ImportError, InvalidFileException, KeyError) as error:
-            issues.append(_issue("unreadable_source", f"Не удалось прочитать файл: {error}", file))
+            code = "unreadable_requirements" if kind == "requirements" else "unreadable_source"
+            issues.append(_issue(code, f"Не удалось прочитать файл: {error}", file))
             continue
         source_notes.extend(notes)
         issues.extend(findings)
@@ -506,7 +543,14 @@ def review_materials(*, structures, results=(), syntheses=(), biology=(), method
                     observations.append((result, "", ""))
 
     control_sources = defaultdict(list)
+    declared_formulas = defaultdict(set)
     for note in source_notes:
+        if (note.kind == "table_metadata" and normalize_label(note.source.section) in
+                {"formula", "molecular formula", "молекулярная формула", "брутто формула"} and
+                re.fullmatch(r"(?:[A-Z][a-z]?\d*)+", note.text.strip())):
+            declared_formulas[
+                (note.source.file_id, note.source.sheet, note.source.row, normalize_source_id(note.source.original_id))
+            ].add(note.text.strip())
         if note.kind not in {"method", "biology"}:
             continue
         for match in REFERENCE_NOTE.finditer(note.text):
@@ -536,6 +580,12 @@ def review_materials(*, structures, results=(), syntheses=(), biology=(), method
                 candidates = aliases
                 if len(candidates) > 1:
                     status = "ambiguous"
+        if len(candidates) == 1:
+            formula_key = (result.source.file_id, result.source.sheet, result.source.row, identity)
+            formulas = declared_formulas.get(formula_key)
+            if formulas and formulas != {parsed[candidates[0]][0]["formula"]}:
+                candidates = []
+                status = "identity_conflict"
         if len(candidates) != 1:
             unresolved.append(replace(result, status=status))
         else:
@@ -544,7 +594,8 @@ def review_materials(*, structures, results=(), syntheses=(), biology=(), method
                                           status="matched" if result.status == "unlinked" else result.status))
 
     def row_key(source):
-        return (source.file_id, source.sheet, source.row, source.records, source.original_id)
+        return (source.file, source.file_id, source.sheet, source.row,
+                source.records, source.paragraph, source.table, source.original_id)
 
     rejected_rows = defaultdict(list)
     for result in unresolved:

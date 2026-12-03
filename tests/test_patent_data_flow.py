@@ -29,9 +29,9 @@ from patent_markush import analyse_markush
 from patent_validation import build_validation
 
 ROOT = Path(__file__).resolve().parents[1]
-SDF = ROOT / "ISM_mols_with_activity (2).sdf"
-XLSX = ROOT / "Insilico_USP1_structures_activities.xlsx"
-SYNTH_NOTE = ROOT / "Записка Синтетика (2).docx"
+SDF = ROOT / "case_materials/ism/structures.sdf"
+XLSX = ROOT / "case_materials/ism/activity.xlsx"
+SYNTH_NOTE = ROOT / "case_materials/ism/synthesis.docx"
 HAS_SOURCE_DATA = SDF.exists() and XLSX.exists()
 HAS_SYNTH_NOTE = HAS_SOURCE_DATA and SYNTH_NOTE.exists()
 

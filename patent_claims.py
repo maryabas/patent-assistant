@@ -67,3 +67,53 @@ def parse_claims_text(text: str) -> list[str]:
                 raise ValueError(f"Claims: пункт {position} ссылается на отсутствующий или последующий пункт.")
         bodies.append(body)
     return bodies
+
+
+def build_structural_claims_text(evidence: dict) -> str:
+    """Use only the selected scaffold, R groups and observed structural subsets."""
+    if formulas := evidence.get("formulas"):
+        text = "\n\n".join(
+            f"{number}. A compound of {formula['name']}. {grouped_formula_text(formula)}\n"
+            + "\n".join(grouped_assignments(formula))
+            for number, formula in enumerate(formulas, start=1)
+        )
+        parse_claims_text(text)
+        return text
+    groups = evidence["allowed_groups_per_position"]
+    observed = evidence["observed_combinations"]
+    positions = tuple(groups)
+    if not positions or not observed or any(set(combination) != set(positions) for combination in observed):
+        raise ValueError("Claims: отсутствуют полные сочетания проверенных R-групп.")
+    if evidence.get("scope") == "expanded":
+        definition = "; ".join(f"{key} is selected from " + ", ".join(values)
+                               for key, values in groups.items())
+    else:
+        tuples = ("(" + ", ".join(row[key] for key in positions) + ")" for row in observed)
+        definition = f"the assignments ({', '.join(positions)}) are selected from " + "; ".join(tuples)
+    clauses = [f"A compound of Formula (I), wherein {definition}."]
+    for family in evidence.get("structural_subfamilies", ()):
+        position = family["position"]
+        group = family["group"]
+        if group in groups.get(position, ()):
+            clauses.append(f"The compound of claim 1, wherein {position} is {group}.")
+    text = "\n\n".join(f"{i}. {clause}" for i, clause in enumerate(clauses, start=1))
+    parse_claims_text(text)
+    return text
+
+
+def grouped_formula_text(formula: dict) -> str:
+    attachments = ", ".join(
+        f"{label} at scaffold atom{'s' if len(indices) > 1 else ''} "
+        + " and ".join(str(index) for index in indices)
+        for label, indices in formula["attachments"].items()
+    )
+    return (
+        f"The positions ({', '.join(formula['positions'])}) have one of the complete assignments below. "
+        f"Attachment positions are {attachments}. "
+        "In each fragment SMILES, [*:n] denotes the bond to scaffold atom n. "
+        "An absent entry indicates that no external fragment is attached at that position."
+    )
+
+
+def grouped_assignments(formula: dict) -> list[str]:
+    return [f"{identifier}: (" + "; ".join(values) + ")." for identifier, *values in formula["rows"]]

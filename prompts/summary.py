@@ -1,17 +1,13 @@
-SUMMARY_PROMPT = """Draft the SUMMARY OF THE INVENTION in formal patent English.
-Write only the section body in one or two concise paragraphs of at most 110 words.
+SUMMARY_PROMPT = """Write the Summary of the Invention in formal patent English.
+Explain the disclosed chemical family, shared scaffold of Formula (I), the
+major actually supported structural differences and any expressly supported use.
+Describe what was assessed experimentally and cite Examples as the evidence.
+Do not infer efficacy from assay results or suggest that all structures were tested.
+Avoid repeating the full substituent definitions or individual numerical results.
+The application inserts an assay paragraph based on the input table.
+Treat the prepared sections as cross-checks, not additional primary evidence.
 
-Describe the disclosed family of compounds with reference to the supplied
-Markush formula. Mention salts, solvates, hydrates, and stereoisomers only to the
-extent supported by the supplied information. State the intended use only when it
-is supported by the supplied material and do not infer therapeutic efficacy from
-assay results.
-
-Do not summarize numerical assay results and do not state that activity data are
-missing. A separate paragraph with exact assay counts and ranges is inserted
-automatically after your text.
-
-Markush formula:
+Verified structural evidence:
 {markush_info}
 
 Compound data:

@@ -11,7 +11,7 @@ from docx.opc.exceptions import PackageNotFoundError
 from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
-from rdkit import Chem
+from rdkit import Chem, rdBase
 from rdkit.Chem import Descriptors
 
 
@@ -20,6 +20,9 @@ EXPLICIT_ID_HEADERS = (
     "compound no",
     "compound number",
     "source id",
+    "internal id",
+    "example",
+    "пример",
     "идентификатор соединения",
     "код соединения",
     "идентификатор вещества",
@@ -50,13 +53,62 @@ def normalize_label(label: str) -> str:
     return " ".join(re.findall(r"\w+", text.replace("_", " ")))
 
 
+def normalize_source_id(value: str) -> str:
+    text = " ".join(unicodedata.normalize("NFKC", str(value)).casefold().split())
+    number = re.fullmatch(r"(?:(?:compound|example|соединение|пример)\s+)?(\d+)", text)
+    if number:
+        return str(int(number[1]))
+    # A space inside an alphanumeric code (for example XIELP 1-60)
+    # is typographical. Do not ignore punctuation, e.g. A-1 and A1.
+    if re.fullmatch(r"[a-zа-я]+\s+\d[\w.-]*", text):
+        return text.replace(" ", "")
+    return text
+
+
+def _recover_text_structures(text: str):
+    """Read only explicitly paired ID/SMILES fields in an unparseable SDF."""
+    field_pattern = re.compile(r">[ \t]*<([^>\r\n]+)>[ \t]*\r?\n([^\r\n]+)")
+    smiles_by_id = {}
+    # A damaged export can put the first field of the next record on the delimiter line.
+    records = re.split(r"(?m)^[ \t]*\$\$\$\$[ \t]*", text)
+    for record in records:
+        source_id = None
+        for field in field_pattern.finditer(record):
+            name, value = field[1].casefold(), field[2].strip()
+            if name == "id":
+                source_id = value
+            elif name == "smiles" and source_id:
+                molecule = Chem.MolFromSmiles(value)
+                if molecule is None:
+                    raise ValueError(f"SDF: некорректный SMILES для {source_id}.")
+                smiles = Chem.MolToSmiles(molecule)
+                if source_id in smiles_by_id and smiles_by_id[source_id] != smiles:
+                    raise ValueError(f"SDF: противоречивые SMILES для {source_id}.")
+                smiles_by_id[source_id] = smiles
+                source_id = None
+    for source_id, smiles in smiles_by_id.items():
+        yield _structure_record(Chem.MolFromSmiles(smiles), source_id, {}, recovered=True)
+
+
+def _structure_record(molecule, source_id, properties, *, recovered=False):
+    return {
+        "source_id": source_id,
+        "smiles": Chem.MolToSmiles(molecule),
+        "formula": Chem.rdMolDescriptors.CalcMolFormula(molecule),
+        "mw": round(Descriptors.MolWt(molecule), 2),
+        "properties": properties,
+        "recovered_from_smiles": recovered,
+    }
+
+
 class DataParser:
     @staticmethod
     def parse_sdf(file_bytes: bytes) -> list[dict]:
         compounds = []
         text = DataParser.parse_text(file_bytes)
-        supplier = Chem.ForwardSDMolSupplier(io.BytesIO(text.encode("utf-8")))
-        for index, molecule in enumerate(supplier, start=1):
+        with rdBase.BlockLogs():
+            molecules = list(Chem.ForwardSDMolSupplier(io.BytesIO(text.encode("utf-8"))))
+        for index, molecule in enumerate(molecules, start=1):
             if molecule is None:
                 continue
             property_names = {normalize_label(name): name for name in molecule.GetPropNames()}
@@ -68,13 +120,11 @@ class DataParser:
                     if source_id:
                         break
             name = molecule.GetProp("_Name").strip() if molecule.HasProp("_Name") else ""
-            compounds.append({
-                "source_id": source_id or name or f"Mol_{index}",
-                "smiles": Chem.MolToSmiles(molecule),
-                "formula": Chem.rdMolDescriptors.CalcMolFormula(molecule),
-                "mw": round(Descriptors.MolWt(molecule), 2),
-                "properties": molecule.GetPropsAsDict(),
-            })
+            compounds.append(_structure_record(
+                molecule, source_id or name or f"Mol_{index}", molecule.GetPropsAsDict(),
+            ))
+        if not compounds:
+            return list(_recover_text_structures(text))
         return compounds
 
     @staticmethod
@@ -112,14 +162,14 @@ class DataParser:
             df = pd.read_csv(io.StringIO(text), sep=delimiter, dtype=str, keep_default_na=False)
         else:
             with pd.ExcelFile(io.BytesIO(file_bytes)) as excel:
-                preview = excel.parse(header=None, nrows=20, dtype=str, keep_default_na=False)
+                preview = pd.read_excel(excel, header=None, nrows=20, dtype=str, keep_default_na=False)
                 explicit_headers = {normalize_label(name) for name in EXPLICIT_ID_HEADERS}
                 header_row = next(
                     (index for index, row in enumerate(preview.itertuples(index=False, name=None))
                      if any(normalize_label(str(cell)) in explicit_headers for cell in row)),
                     0,
                 )
-                df = excel.parse(header=header_row, dtype=str, keep_default_na=False)
+                df = pd.read_excel(excel, header=header_row, dtype=str, keep_default_na=False)
 
         if not len(df.columns):
             return []

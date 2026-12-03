@@ -5,3 +5,5 @@ openpyxl>=3.1.2
 python-docx>=1.1.0
 openai>=1.20.0
 python-dotenv>=1.0.0
+reportlab>=4.2
+xlrd>=2.0.1

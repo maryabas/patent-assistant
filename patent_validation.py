@@ -19,7 +19,7 @@ def _issue(severity, code, message, section=None, source_ref=None):
     return ValidationIssue(severity, code, message, section, source_ref)
 
 
-def build_validation(data: PatentData, sections: dict[str, str] | None = None) -> ValidationReport:
+def build_validation(data: PatentData, sections: dict[str, str] | None = None, *, complete: bool = False) -> ValidationReport:
     issues = []
     in_scope = data.in_scope()
     measurements = [item for assay in data.assays for item in assay.measurements]
@@ -28,6 +28,14 @@ def build_validation(data: PatentData, sections: dict[str, str] | None = None) -
     issues.extend(_validate_data(data, in_scope, measurements))
     if sections:
         issues.extend(_validate_sections(data, sections))
+
+    if complete:
+        for section in ("SUMMARY", "DETAILED DESCRIPTION", "EXAMPLES", "CLAIMS"):
+            if not (sections or {}).get(section, "").strip():
+                if section == "EXAMPLES" and table_rows:
+                    continue
+                issues.append(_issue("error", "missing_required_section",
+                                     f"The draft lacks content for {section}.", section=section))
 
     evidence = data.markush_evidence or {}
     stats = {
@@ -40,7 +48,7 @@ def build_validation(data: PatentData, sections: dict[str, str] | None = None) -
         "synthesis_note_chunks": len(data.synthesis_notes),
         "biology_note_chunks": len(data.biology_notes),
         "excluded_structures": len(data.compounds) - len(in_scope),
-        "observed_combinations": len(evidence.get("observed_combinations") or ()),
+        "observed_combinations": evidence.get("observed_combination_count", 0),
         "covered_structures": len(evidence.get("covered_compounds") or ()),
     }
     return ValidationReport(tuple(issues), stats)
@@ -102,7 +110,7 @@ def _validate_data(data: PatentData, in_scope, measurements) -> list[ValidationI
                     f"A measurement for {measurement.compound_id} is outside the selected scope.",
                     source_ref=measurement.source_column,
                 ))
-            if not measurement.value.strip():
+            if not measurement.value.strip() and not measurement.category:
                 issues.append(_issue(
                     "error", "empty_measurement",
                     f"An empty value is assigned to {measurement.compound_id} for {assay.label}.",
@@ -211,17 +219,25 @@ def _validate_sections(data: PatentData, sections: dict[str, str]) -> list[Valid
                 "The Detailed Description does not mention the supplied assay data.",
                 section="DETAILED DESCRIPTION",
             ))
-        for assay in data.assays:
-            for measurement in assay.measurements:
-                if measurement.value not in detailed and measurement.value not in summary:
-                    issues.append(_issue(
-                        "warning", "value_not_reported",
-                        f"The reported {assay.label} value {measurement.value} for "
-                        f"{measurement.compound_id} is absent from the draft text.",
-                        section="DETAILED DESCRIPTION",
-                        source_ref=measurement.compound_id,
-                    ))
-                    break
+    from patent_claims import parse_claims_text
+
+    if claims := sections.get("CLAIMS"):
+        try:
+            parse_claims_text(claims)
+        except ValueError as error:
+            issues.append(_issue("error", "claims_numbering", str(error), "CLAIMS"))
+        scoped_ids = {compound.patent_id for compound in data.in_scope()}
+        unknown = set(re.findall(r"\bCompound\s+\d+\b", claims)) - scoped_ids
+        if unknown:
+            issues.append(_issue("error", "claim_unknown_compound",
+                                 "Claims refer to a structure outside the reviewed scope: "
+                                 + ", ".join(sorted(unknown)), "CLAIMS"))
+        if data.markush is not None:
+            formulas = data.markush_evidence.get("formulas") or ({"name": "Formula (I)"},)
+            missing = [formula["name"] for formula in formulas if formula["name"] not in claims]
+            if missing:
+                issues.append(_issue("error", "claim_missing_formula",
+                                     "Claims lack the reviewed " + ", ".join(missing) + ".", "CLAIMS"))
 
     for target in data.targets:
         if technical and _mentions(technical, target) is False:

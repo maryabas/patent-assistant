@@ -1,0 +1,93 @@
+[data-testid="stAppViewContainer"] .block-container {
+    max-width: 1160px;
+    padding-top: 3.25rem;
+    padding-bottom: 4rem;
+}
+
+.patent-header {
+    background: #153B31;
+    border-radius: 16px;
+    color: #FBFAF4;
+    margin-bottom: 0.6rem;
+    padding: clamp(1.3rem, 3.4vw, 2.45rem) clamp(1.15rem, 4vw, 2.8rem);
+}
+
+.patent-header p {
+    color: #D0E3D7;
+    margin: 0;
+    font-size: 0.98rem;
+}
+
+.patent-header .patent-brand {
+    color: #B5D9C6;
+    font-size: 0.82rem;
+    letter-spacing: 0.09em;
+    font-weight: 650;
+}
+
+.patent-header h1 {
+    color: inherit;
+    font: 500 clamp(1.8rem, 4.5vw, 3.45rem)/1.08 Georgia, serif;
+    letter-spacing: -0.035em;
+    margin: 0.55rem 0 0.75rem;
+    padding: 0;
+}
+
+[data-testid="stFileUploaderDropzone"] {
+    background: #F7F9F4;
+    border: 1px dashed #A7BDAF;
+    border-radius: 10px;
+}
+
+[data-testid="stFileUploaderDropzone"]:focus-within {
+    border-color: #1D5A49;
+}
+
+.patent-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.65rem;
+    margin-bottom: 0.2rem;
+}
+
+.patent-metrics > div {
+    background: #EAF1E9;
+    border: 1px solid #D6E4D8;
+    border-radius: 10px;
+    padding: 0.7rem 0.9rem;
+}
+
+.patent-metrics strong, .patent-metrics span {
+    display: block;
+}
+
+.patent-metrics strong {
+    color: #173F33;
+    font-size: clamp(1.22rem, 3vw, 1.65rem);
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+}
+
+.patent-metrics span {
+    color: #415E51;
+    font-size: 0.79rem;
+    margin-top: 0.2rem;
+}
+
+@media (max-width: 640px) {
+    [data-testid="stAppViewContainer"] .block-container {
+        padding: 3rem 0.85rem 2rem;
+    }
+
+    .patent-metrics {
+        gap: 0.35rem;
+    }
+
+    .patent-metrics > div {
+        padding: 0.55rem 0.48rem;
+    }
+
+    .patent-metrics span {
+        font-size: 0.72rem;
+    }
+}

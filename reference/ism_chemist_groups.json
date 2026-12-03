@@ -1,0 +1,52 @@
+{
+  "name": "ISM / USP1",
+  "groups": [
+    {
+      "name": "Группа 1",
+      "source_ids": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "12",
+        "13",
+        "14"
+      ]
+    },
+    {
+      "name": "Группа 2",
+      "source_ids": [
+        "7",
+        "8",
+        "9"
+      ]
+    },
+    {
+      "name": "Группа 3",
+      "source_ids": [
+        "10",
+        "11",
+        "15"
+      ]
+    }
+  ],
+  "structure_hashes": {
+    "1": "4da8ecdc4854105def7b5021720aebffbeb9f065dcd0fdb7ff5d7990f5177c07",
+    "2": "3d728df118ddd8f24d2a422706cd847889f18b0dac39feccbf2a7f218eb3c957",
+    "3": "ad90c3efae17fdcf30586608d450b0658b6567b471fb4994d6430ae2a7f9a484",
+    "4": "ae6c722a2a32c7acb60f51f44d020dfd4dd1b4a518b7e9932b80eafd42e44f03",
+    "5": "f14e28e05fd51468849dc298cf9bc240e312dba5b93f1b7205355de45d0cb191",
+    "6": "2a13e1d6eda2e1b145af314225924007b5a7ce159a845ea444b5c4d54bd32419",
+    "7": "ba40c37238ae66f480e71f1deeb2c1b7a4e565733e05b1e731f0bc564a24e350",
+    "8": "dd3d49ab4610a8a6c4c7d51857bb0df1548defe93be72ddef70630cf740ec677",
+    "9": "33f97faa591de26da0f76fbf5de49f64bc7ac8861252350436e463a2ad4465b3",
+    "10": "4eccc5134c8171c3e2451fe3e0928c9a4282510951246260949383d553cd9d4b",
+    "11": "c735a9f8064e65d68cffdc3cca4651ff869dce9739baefa9b5be2e0442c31eb7",
+    "12": "df505339c5ad451080d063290cedfaa38957af6266228acd1a44dd54ec8a0002",
+    "13": "9f5b7a006660f31b026a37470291ac0541274777f1caa667ee88e52f405e5ada",
+    "14": "ca28a1c561d85b2b368e93515024a1b932885d9fcc5ad63462a3119c48cc4aa6",
+    "15": "1c1a40826dce058b9a18de6a3cfe595fec5765e00f086dcb1e720489bbda5815"
+  }
+}

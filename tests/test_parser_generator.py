@@ -74,6 +74,17 @@ def test_parse_sdf_skips_unreadable_records():
     assert compounds[0]["source_id"] == "C-1"
 
 
+def test_sdf_text_recovery_does_not_pair_fields_across_records():
+    data = (
+        b"Broken record\r\n> <ID>\r\nUnpaired\r\n\r\n$$$$\r\n"
+        b"Broken record\r\n> <SMILES>\r\nCC\r\n\r\n"
+        b"$$$$> <ID>\r\nPaired\r\n\r\n> <SMILES>\r\nCCO\r\n\r\n$$$$\r\n"
+    )
+    compounds = DataParser.parse_sdf(data)
+    assert [(compound["source_id"], compound["smiles"]) for compound in compounds] == [("Paired", "CCO")]
+    assert compounds[0]["recovered_from_smiles"]
+
+
 def test_parse_csv_sniffs_delimiter_strips_id_and_drops_empty_cells():
     assert DataParser.parse_tabular(CSV_DATA, "activity.csv") == CSV_RECORDS
 

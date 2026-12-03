@@ -9,7 +9,21 @@ from typing import Literal
 
 ActivityTable = tuple[list[str], list[list[str]]]
 NOTE_LIMIT = 6000
-SYNTHESIS_HEADING = re.compile(r"(?im)^[ \t]*(?:соединение|compound|пример|example)[ \t]+([^\s:.]+)[.:]?[ \t]*$")
+SYNTHESIS_HEADING = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}\s+|\*{1,2})?"
+    r"(?:(?:соединение|compound)[ \t]+([^\s:.*]+)[.:]?[ \t]*\**[ \t]*$"
+    r"|(?:пример|example)[ \t]+(\d+)(?:[.:][ \t]*.*|[ \t]*\**[ \t]*$)"
+    r"|(?:детальный синтез|detailed synthesis):[ \t]*([^\s*]+))"
+)
+STAGE_HEADING = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+|\*{1,2})?"
+    r"(?:step|stage|шаг|стадия|этап|example|пример)[ \t]+[\w.-]+(?:[.:][ \t]*.*)?$"
+)
+BIOLOGY_HEADING = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+[^\n]+|\*\*[^\n*]+\*\*|"
+    r"определение биологической активности[^\n]*|"
+    r"(?:biological|cell|enzyme|enzymatic|in vitro|in vivo)[^\n]{0,90}(?:assay|protocol|culture)[^\n]*)[ \t]*$"
+)
 MEASUREMENT_PATTERN = re.compile(r"(?i)\b(?:IC|EC|GI|CC)\s*\d+\b|\b(?:Ki|Kd|TGI)\b")
 UNIT_MAP = {
     "nm": "nM",
@@ -164,6 +178,8 @@ class PatentData:
     scope_variant: str
     records_count: int
     validation: ValidationReport = field(default_factory=ValidationReport)
+    activity_legend: tuple[str, ...] = ()
+    background_sources: str = ""
 
     def compound(self, patent_id: str) -> CompoundData | None:
         return next((item for item in self.compounds if item.patent_id == patent_id), None)
@@ -197,7 +213,7 @@ def parse_assay_label(label: str) -> AssaySpec:
         parameter = raw_parameter[:1].upper() + raw_parameter[1:].lower()
     else:
         parameter = raw_parameter.upper()
-    target = display[:match.start()].strip(" ,;:-_")
+    target = display[:match.start()].strip(" ,;:-_([])")
     unit_text = display[match.end():].strip(" ,;:-_()[]")
     unit_token = unit_text.split()[0] if unit_text else ""
     unit = UNIT_MAP.get(unit_token.casefold(), "")
@@ -218,10 +234,11 @@ def normalize_activity_columns(columns: list[str]) -> list[str]:
         label = str(column)
         if label in {"Compound", "Source ID"}:
             normalized.append(label)
-        elif label.endswith(CATEGORY_SUFFIX):
-            normalized.append(_format_assay_header(label[:-len(CATEGORY_SUFFIX)]) + CATEGORY_SUFFIX)
         else:
-            normalized.append(_format_assay_header(label))
+            suffix = next((suffix for suffix in (CATEGORY_SUFFIX, " (user category)")
+                           if label.endswith(suffix)), "")
+            base = label[:-len(suffix)] if suffix else label
+            normalized.append(_format_assay_header(base) + suffix)
     return normalized
 
 
@@ -245,40 +262,47 @@ def split_note_parts(text: str):
 
 
 def split_analytical_content(text: str) -> tuple[str, tuple[str, ...]]:
-    """Separate reported analytical characterization from the synthetic narrative.
-
-    The narrative keeps every stage, reagent, quantity, condition and yield. The
-    analytical sentences are rendered separately so that the language model cannot
-    silently drop LC-MS, [M+H]+ or NMR values while shortening an example.
-    """
+    """Retain whole analytical paragraphs with their nearest explicit stage."""
     narrative = []
     analytical = []
-    for paragraph in text.split("\n\n"):
-        kept = []
-        for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
-            sentence = sentence.strip()
-            if not sentence:
-                continue
-            if ANALYTICAL_MARKER.search(sentence):
-                analytical.append(sentence)
+    stage = ""
+    for paragraph in re.split(r"\n[ \t]*\n", text):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        heading = next((line.strip(" *#") for line in paragraph.splitlines()
+                        if STAGE_HEADING.fullmatch(line)), "")
+        if heading:
+            stage = heading
+        if ANALYTICAL_MARKER.search(paragraph):
+            if stage and not heading and not paragraph.startswith("Source analytical table"):
+                analytical.append(stage + "\n" + paragraph)
             else:
-                kept.append(sentence)
-        if kept:
-            narrative.append(" ".join(kept))
-    return "\n\n".join(narrative).strip(), tuple(dict.fromkeys(analytical))
+                analytical.append(paragraph)
+        else:
+            narrative.append(paragraph)
+    return "\n\n".join(narrative), tuple(analytical)
 
 
 def split_synthesis_note(synthesis: str):
+    from parser import normalize_source_id
+
     headings = list(SYNTHESIS_HEADING.finditer(synthesis))
-    if not headings:
+    section_boundaries = [match.start() for match in re.finditer(r"(?m)^[ \t]*#{1,2}[ \t]+", synthesis)]
+    if not headings and not section_boundaries:
         return {}, [synthesis] if synthesis.strip() else []
     records = {}
     repeated = set()
-    unlinked = [synthesis[:headings[0].start()].strip()]
-    for index, heading in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(synthesis)
-        note = synthesis[heading.start():end].strip()
-        key = heading[1].casefold()
+    starts = sorted({0, len(synthesis), *section_boundaries, *(item.start() for item in headings)})
+    by_start = {heading.start(): heading for heading in headings}
+    unlinked = []
+    for start, end in zip(starts, starts[1:]):
+        note = synthesis[start:end].strip()
+        heading = by_start.get(start)
+        if heading is None:
+            unlinked.append(note)
+            continue
+        key = normalize_source_id(next(value for value in heading.groups() if value is not None))
         if key in records:
             unlinked.append(records.pop(key))
             repeated.add(key)
@@ -299,18 +323,50 @@ def _append_note_chunks(
 
 
 def _build_note_chunks(synthesis: str, biology: str, known_ids: set[str]) -> tuple[tuple[NoteChunk, ...], tuple[NoteChunk, ...]]:
+    from parser import normalize_source_id
+    from source_review import without_result_tables
+
     synthesis_chunks = []
     biology_chunks = []
     if synthesis.strip():
         records, unlinked = split_synthesis_note(synthesis)
+        retained_unlinked = []
         for text in unlinked:
+            pending = []
+            analytical_table = False
+            for line in text.splitlines():
+                if not line.strip():
+                    pending.append(line)
+                    continue
+                cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+                if line.lstrip().startswith("|") and ANALYTICAL_MARKER.search(line):
+                    analytical_table = any(cell.casefold() in {"id", "internal id", "compound id"}
+                                           for cell in cells)
+                    if analytical_table:
+                        continue
+                if analytical_table and line.lstrip().startswith("|"):
+                    if re.fullmatch(r"[-:]+", cells[0]):
+                        continue
+                    key = normalize_source_id(cells[0])
+                    if key in known_ids:
+                        evidence = "Source analytical table (NMR), " + " | ".join(cells)
+                        records[key] = "\n\n".join(filter(None, (records.get(key), evidence)))
+                        continue
+                analytical_table = False
+                pending.append(line)
+            retained_unlinked.append("\n".join(pending))
+        for text in retained_unlinked:
             if text.strip():
                 _append_note_chunks(synthesis_chunks, "synthesis", None, text, False)
         for key, text in records.items():
             if text.strip():
                 _append_note_chunks(synthesis_chunks, "synthesis", key, text, key in known_ids)
-    if biology.strip():
-        _append_note_chunks(biology_chunks, "biology", None, biology, False)
+    biology = without_result_tables(biology)
+    if biology:
+        headings = list(BIOLOGY_HEADING.finditer(biology))
+        cuts = sorted({0, len(biology), *(heading.start() for heading in headings)})
+        for start, end in zip(cuts, cuts[1:]):
+            _append_note_chunks(biology_chunks, "biology", None, biology[start:end], False)
     return tuple(synthesis_chunks), tuple(biology_chunks)
 
 
@@ -318,7 +374,7 @@ def _measurements_from_table(activity_table: ActivityTable) -> dict[str, list[Me
     columns, rows = normalized_activity_table(activity_table)
     measurement_columns = []
     for index, column in enumerate(columns):
-        if index < 2 or column.endswith(CATEGORY_SUFFIX):
+        if index < 2 or column.endswith((CATEGORY_SUFFIX, " (user category)")):
             continue
         spec = parse_assay_label(column)
         category_index = None
@@ -333,11 +389,13 @@ def _measurements_from_table(activity_table: ActivityTable) -> dict[str, list[Me
         patent_id = str(row[0])
         for index, spec, category_index in measurement_columns:
             value = str(row[index]) if index < len(row) else ""
-            if not value:
-                continue
+            if value.strip().casefold() in {"—", "–", "-", "nd", "n/d", "n/a", "na"}:
+                value = ""
             category = None
             if category_index is not None and category_index < len(row) and row[category_index]:
                 category = str(row[category_index])
+            if not value and not category:
+                continue
             measurements[patent_id].append(Measurement(
                 assay_label=spec.label,
                 target=spec.target,
@@ -404,7 +462,12 @@ def build_patent_data(
     scope_variant: str = "narrow",
     records_count: int | None = None,
     title: str = "DRAFT INTERNATIONAL PATENT APPLICATION",
+    activity_legend: tuple[str, ...] = (),
+    background_sources: str = "",
+    excluded_synthesis: set[str] | None = None,
 ) -> PatentData:
+    from parser import normalize_source_id
+
     normalized_table = normalized_activity_table(activity_table)
     measurements = _measurements_from_table(normalized_table)
 
@@ -438,8 +501,15 @@ def build_patent_data(
     columns, rows = normalized_table
     export_rows = [row for row in rows if row and str(row[0]) in covered]
     synthesis_notes, biology_notes = _build_note_chunks(
-        synthesis, biology, {compound.source_id.strip().casefold() for compound in compound_data},
+        synthesis, biology, {normalize_source_id(compound.source_id) for compound in compound_data},
     )
+
+    if excluded_synthesis:
+        blocked_source_ids = {
+            normalize_source_id(compound.source_id) for compound in compound_data
+            if compound.patent_id in excluded_synthesis
+        }
+        synthesis_notes = tuple(item for item in synthesis_notes if item.source_id not in blocked_source_ids)
 
     return PatentData(
         title=title,
@@ -455,11 +525,14 @@ def build_patent_data(
         markush_evidence=markush_evidence,
         scope_variant=scope_variant,
         records_count=len(rows) if records_count is None else records_count,
+        activity_legend=activity_legend, background_sources=background_sources,
     )
 
 
 def format_measurement(measurement: Measurement) -> str:
     value = measurement.value
+    if not value:
+        return f"category {measurement.category}"
     if measurement.unit:
         value = f"{value} {measurement.unit}"
     if measurement.category:
@@ -497,12 +570,18 @@ def render_summary_activity(data: PatentData) -> str:
     return " ".join(phrases)
 
 
-def render_detailed_activity(data: PatentData) -> str:
+def render_detailed_activity(data: PatentData, *, include_values: bool = True) -> str:
     assays = [assay for assay in data.assays if assay.measurements]
     if not assays:
         return ""
     paragraphs = ["Biological Activity"]
     for assay in assays:
+        if not include_values:
+            paragraphs.append(
+                f"Results for the {assay.label} assay are shown in the Experimental Results table "
+                f"for {len(assay.compound_ids)} compounds."
+            )
+            continue
         values = "; ".join(
             f"{measurement.compound_id}, {format_measurement(measurement)}"
             for measurement in assay.measurements
@@ -542,10 +621,17 @@ def render_markush_patent_text(data: PatentData) -> str:
     Detailed Description always defines every variable position explicitly.
     """
     evidence = data.markush_evidence or {}
+    if formulas := evidence.get("formulas"):
+        from patent_claims import grouped_assignments, grouped_formula_text
+
+        return "\n\n".join(
+            "\n\n".join((formula["name"], grouped_formula_text(formula), *grouped_assignments(formula)))
+            for formula in formulas
+        )
     allowed = evidence.get("allowed_groups_per_position") or {}
     positions = list(allowed)
     if not positions:
-        return "Formula (I) is the Markush structure shown above."
+        return ""
     lines = [
         "Formula (I) is the Markush structure shown above. "
         f"The variable substitution positions are {', '.join(positions)}."
@@ -586,7 +672,12 @@ def render_markush_patent_text(data: PatentData) -> str:
                     lines.append(
                         f"{position} is selected from the group consisting of: " + "; ".join(values) + "."
                     )
-    lines.append("The individual groups at each position are defined by the selected Markush scope.")
+    for family in evidence.get("structural_subfamilies", ()):
+        lines.append(
+            f"A disclosed structural subset has {family['position']} = {family['group']}. "
+            f"Examples include {', '.join(family['compounds'])}."
+        )
+
     return "\n\n".join(lines)
 
 

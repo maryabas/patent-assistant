@@ -7,8 +7,8 @@ features and summaries of experimental results to the separate Summary section.
 
 TECHNICAL FIELD requirements:
 - 1-2 paragraphs defining the field of medicinal chemistry, pharmacology and organic synthesis.
-- State that the invention relates to novel chemical compounds, pharmaceutical compositions
-  and methods of modulating the supplied target or treating associated diseases.
+- State the supported field of the disclosed compounds and assays. Do not claim novelty,
+  pharmaceutical compositions, inhibition mechanisms or disease treatment from an assay label.
 - Name the target from the target data explicitly. Do not state that the target is unknown.
 
 BACKGROUND requirements:

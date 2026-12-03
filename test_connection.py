@@ -1,21 +1,16 @@
-from llm_service import YandexQwenService, YandexServiceError
+from llm_service import YandexQwenService, YandexServiceError, check_connection
 
 
 def main() -> int:
     try:
         service = YandexQwenService()
         print(f"Проверка Yandex AI Studio. Модель: {service.model_name}")
-        answer = service.complete(
-            "Отвечай кратко.",
-            "Напиши только слово «готово».",
-            max_completion_tokens=1024,
-            task="Проверка подключения",
-        )
+        check_connection(service)
     except YandexServiceError as error:
         print(error)
         return 1
 
-    print(f"Подключение работает. Ответ модели: {answer}")
+    print("Текстовый и JSON-запросы прошли. Патентные документы не отправлялись.")
     return 0
 
 

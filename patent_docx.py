@@ -42,6 +42,11 @@ def export_patent_docx(
             compounds = list(patent_data.in_scope())
         if markush is None:
             markush = patent_data.markush_evidence
+    grouped = (markush or {}).get("formulas", ())
+    images = getattr(patent_data.markush, "formula_images", ()) if patent_data else ()
+    if len(grouped) != len(images):
+        raise ValueError("Для каждой групповой формулы нужен проверенный рисунок каркаса.")
+    formula_images = dict(zip((formula["name"] for formula in grouped), images, strict=True))
     claim_bodies = parse_claims_text(draft_sections["CLAIMS"]) if "CLAIMS" in draft_sections else []
     document = Document()
     document.core_properties.language = "en-US"
@@ -60,26 +65,44 @@ def export_patent_docx(
         paragraph = document.add_heading(heading, level=1)
         if heading == "CLAIMS":
             paragraph.paragraph_format.page_break_before = True
+            if grouped:
+                _add_claims(document, claim_bodies, formula_images)
+                continue
+            if markush and any("Formula (I)" in body for body in claim_bodies):
+                picture = draw_scaffold(markush["core_smiles_with_numbered_attachment_atoms"])
+                _insert_picture(document, picture, "Formula (I)")
             _add_claims(document, claim_bodies)
             continue
         if heading == "DETAILED DESCRIPTION" and markush:
-            _add_formula(document, markush, patent_data)
+            if grouped:
+                from patent_data import render_markush_patent_text
+
+                definitions = render_markush_patent_text(patent_data)
+                if definitions not in content:
+                    content = "\n\n".join(filter(str.strip, (definitions, content)))
+            else:
+                _add_formula(document, markush, patent_data, content)
         for text in content.split("\n\n"):
             text = text.strip()
             if not text:
                 continue
-            if heading in {"DETAILED DESCRIPTION", "EXAMPLES"} and text == "Biological Activity":
+            if heading == "DETAILED DESCRIPTION" and text in formula_images:
+                document.add_heading(text, level=2)
+                _insert_picture(document, formula_images[text], text + ". Scaffold and attachment positions.")
+            elif heading in {"DETAILED DESCRIPTION", "EXAMPLES"} and text == "Biological Activity":
                 document.add_heading(text, level=2)
             elif heading == "EXAMPLES" and (
                 re.fullmatch(r"Example \d+ \(Compound \d+\)", text)
-                or text in {"Synthesis Notes with Unverified Compound Links", "Biological Assay Protocols"}
+                or re.fullmatch(r"Biological Assay Protocol \d+", text)
+                or text in {"Synthesis Notes with Unverified Compound Links", "Biological Assay Protocols",
+                            "Source Analytical Records", "Shared Source Procedures"}
             ):
                 document.add_heading(text, level=2)
             else:
                 document.add_paragraph(text)
         if heading == "EXAMPLES":
             if activity_table and activity_table[1]:
-                _add_results(document, activity_table)
+                _add_results(document, activity_table, patent_data.activity_legend if patent_data else ())
             if compounds:
                 _add_structures(document, compounds)
     document.save(target)
@@ -128,7 +151,7 @@ def _set_styles(document):
     styles["Patent Figure"].paragraph_format.keep_with_next = True
 
 
-def _add_claims(document, bodies: list[str]):
+def _add_claims(document, bodies: list[str], pictures=None):
     numbering = document.part.numbering_part.element
     abstract_id = max((int(node.get(qn("w:abstractNumId"))) for node in numbering.findall(qn("w:abstractNum"))),
                       default=-1) + 1
@@ -153,16 +176,29 @@ def _add_claims(document, bodies: list[str]):
     else:
         first_num.addprevious(abstract)
     num_id = numbering.add_num(abstract_id).numId
+    inserted = set()
     for body in bodies:
+        for label, picture in (pictures or {}).items():
+            if label in body and label not in inserted:
+                _insert_picture(document, picture, label)
+                inserted.add(label)
         paragraph = document.add_paragraph(body, style="Patent Claim")
         num = paragraph._p.get_or_add_pPr().get_or_add_numPr()
         num.get_or_add_ilvl().val = 0
         num.get_or_add_numId().val = num_id
 
 
-def _add_results(document, activity_table: ActivityTable):
+def _add_results(document, activity_table: ActivityTable, legend=()):
     columns, rows = activity_table
     document.add_heading("Experimental Results", level=2)
+    document.add_paragraph("An em dash indicates that no verified value is available for that compound and assay.")
+    if any(column.endswith(" (category)") for column in columns):
+        document.add_paragraph("Reported categories are reproduced from source records.")
+    if legend:
+        document.add_paragraph("User-defined activity categories")
+        for rule in legend:
+            document.add_paragraph(rule)
+        document.add_paragraph("An interval or bound is classified only when it fits entirely within one category.")
     table = document.add_table(rows=0, cols=len(columns))
     table.style = "Table Grid"
     table.autofit = False
@@ -177,7 +213,8 @@ def _add_results(document, activity_table: ActivityTable):
         properties.append(OxmlElement("w:cantSplit"))
         if index == 0:
             properties.append(OxmlElement("w:tblHeader"))
-        for cell, value in zip(row.cells, values, strict=True):
+        for cell, value, ratio in zip(row.cells, values, ratios, strict=True):
+            cell.width = Emu(round(width * ratio))
             if index == 0:
                 shading = OxmlElement("w:shd")
                 shading.set(qn("w:fill"), "F2F2F2")
@@ -199,7 +236,7 @@ def _add_structures(document, compounds: list):
             _add_molecule_picture(document, molecule, caption)
 
 
-def _add_formula(document, report, patent_data=None):
+def _add_formula(document, report, patent_data=None, content=""):
     document.add_heading("Formula (I)", level=2)
     picture = draw_scaffold(report["core_smiles_with_numbered_attachment_atoms"])
     _insert_picture(document, picture, "Formula (I). Source scaffold and attachment positions.")
@@ -211,7 +248,9 @@ def _add_formula(document, report, patent_data=None):
         description = "Formula (I) is the Markush structure shown above."
         if positions:
             description += f" The variable substitution positions are {positions}."
-    document.add_paragraph(description)
+    if description not in content:
+        for paragraph in description.split("\n\n"):
+            document.add_paragraph(paragraph)
 
 
 def _add_molecule_picture(document, molecule, caption):

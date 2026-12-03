@@ -1,9 +1,19 @@
-DETAILED_DESCRIPTION_PROMPT = """На основе описания формулы Маркуша и заместителей:
+DETAILED_DESCRIPTION_PROMPT = """Draft the Detailed Description of the disclosed family in patent English.
+Use only these records and write through three topics where evidence is available:
+the shared scaffold and its attachment positions, structural subfamilies or recurring
+substitution patterns, and the specific embodiments documented in Examples.
+Explain structural similarities and differences using only verified fragments.
+Do not repeat full substituent lists: the application inserts the canonical Formula (I)
+definition. Do not reproduce data tables, measurement values or internal field names.
+Do not infer therapeutic use, salts, stereochemistry, preference or generalizations
+beyond the verified evidence. Refer to a Compound number only when present below.
+
+Verified Formula (I):
 {markush_info}
 
-Сформируй раздел «ПОДРОБНОЕ ОПИСАНИЕ ИЗОБРЕТЕНИЯ» (DETAILED DESCRIPTION) для патентной заявки.
-Раздел должен включать:
-1. Полное раскрытие общей формулы и подробное описание каждого радикала (R1, R2 и т.д.).
-2. Стандартные патентно-химические определения терминов: алкил, циклоалкил, гетероциклил, арил, гетероарил, галоген, галогеналкил и допустимые варианты замещения.
-3. Описание предпочтительных вариантов осуществления изобретения (предпочтительные подгруппы соединений).
-4. Описание фармацевтически приемлемых солей (соли присоединения кислот и оснований), кристаллографических/полиморфных форм, а также лекарственных форм и путей введения."""
+Source compounds:
+{compounds_data}
+
+Documented assays:
+{activity_data}
+"""

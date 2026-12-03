@@ -22,12 +22,26 @@ class MarkushReport:
     def total(self) -> int:
         return len(self.rows) + len(self.excluded)
 
+    def subfamilies(self, limit: int = 4) -> list[dict]:
+        """Find proper subsets sharing one observed substituent assignment."""
+        subsets = {}
+        for index, position in enumerate(self.positions, start=2):
+            by_group = defaultdict(list)
+            for row in self.rows:
+                by_group[row[index]].append(row[0])
+            for group, compounds in by_group.items():
+                if 2 <= len(compounds) < len(self.rows):
+                    subsets.setdefault(tuple(compounds), (position, group))
+        ranked = sorted(subsets, key=len, reverse=True)
+        return [{"position": subsets[ids][0], "group": subsets[ids][1],
+                 "compounds": list(ids)} for ids in ranked[:limit]]
+
     def model_data(self, variant: str) -> dict:
         """Supply the selected scope and source associations without expanding the series."""
         if variant not in {"narrow", "expanded"}:
             raise ValueError("Выберите вариант формулы.")
         if variant == "expanded" and self.formal_count is None:
-            raise ValueError("Независимость позиций не подтверждена. Выберите узкий вариант.")
+            raise ValueError("Позиции связаны. Выберите узкий вариант или уточните каркас.")
         groups = dict(zip(self.positions, self.allowed_groups, strict=True))
         observed = [dict(zip(self.positions, item, strict=True)) for item in self.combinations]
         return {
@@ -46,6 +60,7 @@ class MarkushReport:
             "covered_compounds": [row[0] for row in self.rows],
             "excluded_compounds": [item[0] for item in self.excluded],
             "observed_combination_count": len(self.combinations),
+            "structural_subfamilies": self.subfamilies(),
             "scope_combination_count": len(self.combinations) if variant == "narrow" else self.formal_count,
         }
 

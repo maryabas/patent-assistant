@@ -1,9 +1,12 @@
 import logging
-from collections import Counter, defaultdict
+import re
+from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 from typing import BinaryIO
 
-from parser import normalize_label
+from rdkit import Chem, rdBase
+
+from parser import normalize_label, normalize_source_id
 from patent_docx import ActivityTable, export_patent_docx
 
 
@@ -13,17 +16,39 @@ logger = logging.getLogger("ai_assistant.generator")
 class PatentWorkflow:
     @staticmethod
     def unify_compounds(sdf_data: list[dict], bio_data: list[dict]) -> list[dict]:
-        bio_lookup = defaultdict(list)
-        for row in bio_data:
-            bio_lookup[str(row["source_id"]).strip().casefold()].append(row)
+        by_id = defaultdict(list)
+        by_structure = defaultdict(list)
+        for index, structure in enumerate(sdf_data):
+            by_id[normalize_source_id(structure["source_id"])].append(index)
+            by_structure[structure["smiles"]].append(index)
 
-        id_counts = Counter(str(molecule["source_id"]).strip().casefold() for molecule in sdf_data)
+        matches = defaultdict(list)
+        rejected = []
+        for row in bio_data:
+            source_id = normalize_source_id(row["source_id"])
+            ids = by_id.get(source_id, [])
+            raw_smiles = next((str(value) for key, value in row.items()
+                               if normalize_label(key) in {"smiles", "canonical smiles"}), "")
+            structure_ids = []
+            if raw_smiles:
+                with rdBase.BlockLogs():
+                    molecule = Chem.MolFromSmiles(raw_smiles)
+                if molecule is not None:
+                    structure_ids = by_structure.get(Chem.MolToSmiles(molecule), [])
+            candidates = ([item for item in ids if item in structure_ids] if ids and raw_smiles
+                          else (structure_ids if raw_smiles else ids))
+            if len(candidates) != 1:
+                rejected.append(str(row["source_id"]))
+                continue
+            index = candidates[0]
+            # The structural match is an explicit alias, not a row-position match.
+            matches[index].append(row)
+
         unified = []
         for idx, mol in enumerate(sdf_data, start=1):
             source_id = mol["source_id"]
-            normalized_id = str(source_id).strip().casefold()
-            ambiguous_source_id = id_counts[normalized_id] > 1
-            matched_rows = [] if ambiguous_source_id else bio_lookup.get(normalized_id, [])
+            ambiguous_source_id = len(by_id[normalize_source_id(source_id)]) > 1
+            matched_rows = matches[idx - 1]
             unified.append({
                 "patent_id": f"Compound {idx}",
                 "original_id": source_id,
@@ -32,9 +57,12 @@ class PatentWorkflow:
                 "formula": mol["formula"],
                 "bio_activity": matched_rows,
                 "_source_properties": mol.get("properties", {}),
+                "recovered_from_smiles": mol.get("recovered_from_smiles", False),
                 "ambiguous_source_id": ambiguous_source_id,
             })
 
+        if rejected:
+            logger.warning("Несопоставленных строк результатов: %d.", len(rejected))
         matched_count = sum(bool(compound["bio_activity"]) for compound in unified)
         logger.info("Сопоставлено %d из %d структур с экспериментальными результатами.", matched_count, len(unified))
         return unified
@@ -46,9 +74,19 @@ class PatentWorkflow:
             for compound in compounds
             for result in compound["bio_activity"]
         ]
-        measurements = list(dict.fromkeys(
-            field for _, result in matched for field in result if field != "source_id"
-        ))
+        from patent_data import CATEGORY_SUFFIX, parse_assay_label
+
+        fields = list(dict.fromkeys(field for _, result in matched for field in result if field != "source_id"))
+        # Keep ancillary result notes, while keeping structural identifiers and
+        # derived whole-row indicators out of the assay columns.
+        metadata = {"smiles", "canonical smiles", "name", "formula", "molecular formula",
+                    "mw", "mw calc", "clog p", "example", "пример", "internal id", "номер"}
+        measurements = [
+            field for field in fields
+            if not field.endswith(CATEGORY_SUFFIX) and normalize_label(field) not in metadata
+            and not (parse_assay_label(field).parameter and not parse_assay_label(field).unit
+                     and re.search(r"[<>=≤≥]", field))
+        ]
         if not measurements:
             return [], []
 
@@ -59,8 +97,9 @@ class PatentWorkflow:
                 for key, value in compound.get("_source_properties", {}).items()
             }
             reported_categories.append({
-                field: PatentWorkflow._reported_category(field, result[field], properties)
-                for field in measurements if field in result
+                field: str(result.get(f"{field}{CATEGORY_SUFFIX}", "")) or
+                PatentWorkflow._reported_category(field, result.get(field, ""), properties)
+                for field in measurements
             })
         category_fields = {
             field for categories in reported_categories

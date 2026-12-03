@@ -12,7 +12,8 @@ from rdkit import Chem
 from rdkit.Chem import rdDepictor
 from rdkit.Chem.Draw import rdMolDraw2D
 
-from patent_claims import parse_claims_text
+from patent_claims import grouped_assignments, parse_claims_text
+from patent_notation import add_latex, add_notation, notation_blocks
 
 if TYPE_CHECKING:
     from patent_data import PatentData
@@ -71,7 +72,7 @@ def export_patent_docx(
             if markush and any("Formula (I)" in body for body in claim_bodies):
                 picture = draw_scaffold(markush["core_smiles_with_numbered_attachment_atoms"])
                 _insert_picture(document, picture, "Formula (I)")
-            _add_claims(document, claim_bodies)
+            _add_claims(document, claim_bodies, markush=bool(markush))
             continue
         if heading == "DETAILED DESCRIPTION" and markush:
             if grouped:
@@ -82,9 +83,14 @@ def export_patent_docx(
                     content = "\n\n".join(filter(str.strip, (definitions, content)))
             else:
                 _add_formula(document, markush, patent_data, content)
-        for text in content.split("\n\n"):
+        blocks = _description_blocks(content, grouped if heading == "DETAILED DESCRIPTION" else ())
+        for text, equation, formula in blocks:
+            if formula:
+                _add_markush_tables(document, formula)
+                continue
             text = text.strip()
-            if not text:
+            if equation:
+                _add_display_equation(document, text)
                 continue
             if heading == "DETAILED DESCRIPTION" and text in formula_images:
                 document.add_heading(text, level=2)
@@ -99,7 +105,8 @@ def export_patent_docx(
             ):
                 document.add_heading(text, level=2)
             else:
-                document.add_paragraph(text)
+                add_notation(document.add_paragraph(), text,
+                             markush=bool(markush) and heading == "DETAILED DESCRIPTION")
         if heading == "EXAMPLES":
             if activity_table and activity_table[1]:
                 _add_results(document, activity_table, patent_data.activity_legend if patent_data else ())
@@ -108,14 +115,39 @@ def export_patent_docx(
     document.save(target)
 
 
+def _description_blocks(content, formulas):
+    """Lay out intact assignment lists from the verified evidence as tables."""
+    tables = {}
+    for formula in formulas:
+        rows = grouped_assignments(formula)
+        if rows:
+            tables[rows[0]] = (rows, formula)
+    blocks = [(text.strip(), equation) for text, equation in notation_blocks(content)]
+    next_block = 0
+    for index, (text, equation) in enumerate(blocks):
+        if index < next_block:
+            continue
+        expected = tables.get(text)
+        if expected and not equation:
+            rows, formula = expected
+            end = index + len(rows)
+            if blocks[index:end] == [(row, False) for row in rows]:
+                yield "", False, formula
+                next_block = end
+                continue
+        yield text, equation, None
+
+
 def _add_page_number(section):
     paragraph = section.header.paragraphs[0]
     paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    run = paragraph.add_run()
-    run.font.size = Pt(11)
     field = OxmlElement("w:fldSimple")
     field.set(qn("w:instr"), "PAGE")
-    run._r.addnext(field)
+    run = paragraph.add_run("1")
+    run.font.name = "Times New Roman"
+    run.font.size = Pt(11)
+    field.append(run._r)
+    paragraph._p.append(field)
 
 
 def _set_styles(document):
@@ -123,6 +155,7 @@ def _set_styles(document):
     normal = styles["Normal"]
     normal.font.name = "Times New Roman"
     normal.font.size = Pt(12)
+    normal.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     normal.paragraph_format.line_spacing = 1.5
     normal.paragraph_format.space_after = Pt(6)
     for name, size in (("Title", 16), ("Heading 1", 14), ("Heading 2", 12)):
@@ -131,12 +164,21 @@ def _set_styles(document):
         style.font.size = Pt(size)
         style.font.bold = True
         style.font.color.rgb = RGBColor(0, 0, 0)
-        style.paragraph_format.keep_with_next = True
+        fonts = style.element.rPr.rFonts
+        for attribute in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"):
+            fonts.attrib.pop(qn(f"w:{attribute}"), None)
+        formatting = style.paragraph_format
+        formatting.alignment = WD_ALIGN_PARAGRAPH.CENTER if name == "Title" else WD_ALIGN_PARAGRAPH.LEFT
+        formatting.line_spacing = 1.25
+        formatting.space_before = Pt(0 if name == "Title" else 9)
+        formatting.space_after = Pt(6)
+        formatting.keep_with_next = True
         for border in style.element.xpath("./w:pPr/w:pBdr"):
             border.getparent().remove(border)
     for name, size, alignment in (
-        ("Patent Claim", 12, WD_ALIGN_PARAGRAPH.LEFT),
+        ("Patent Claim", 12, WD_ALIGN_PARAGRAPH.JUSTIFY),
         ("Patent Figure", 12, WD_ALIGN_PARAGRAPH.CENTER),
+        ("Patent Equation", 12, WD_ALIGN_PARAGRAPH.CENTER),
         ("Patent Caption", 10, WD_ALIGN_PARAGRAPH.CENTER),
         ("Patent Table", 10, WD_ALIGN_PARAGRAPH.LEFT),
         ("Patent Note", 10, WD_ALIGN_PARAGRAPH.LEFT),
@@ -145,13 +187,15 @@ def _set_styles(document):
         style.base_style = normal
         style.font.size = Pt(size)
         style.paragraph_format.alignment = alignment
-        style.paragraph_format.space_after = Pt(3)
-        if name != "Patent Claim":
+        style.paragraph_format.space_after = Pt(6 if name in {"Patent Claim", "Patent Equation"} else 3)
+        if name == "Patent Equation":
+            style.paragraph_format.space_before = Pt(3)
+        elif name != "Patent Claim":
             style.paragraph_format.line_spacing = 1.15
     styles["Patent Figure"].paragraph_format.keep_with_next = True
 
 
-def _add_claims(document, bodies: list[str], pictures=None):
+def _add_claims(document, bodies: list[str], pictures=None, *, markush=True):
     numbering = document.part.numbering_part.element
     abstract_id = max((int(node.get(qn("w:abstractNumId"))) for node in numbering.findall(qn("w:abstractNum"))),
                       default=-1) + 1
@@ -182,7 +226,15 @@ def _add_claims(document, bodies: list[str], pictures=None):
             if label in body and label not in inserted:
                 _insert_picture(document, picture, label)
                 inserted.add(label)
-        paragraph = document.add_paragraph(body, style="Patent Claim")
+        paragraph = document.add_paragraph(style="Patent Claim")
+        for index, (text, equation) in enumerate(notation_blocks(body)):
+            if index:
+                paragraph.add_run().add_break()
+            if equation:
+                if not add_latex(paragraph, text, display=True, max_width=446):
+                    paragraph.add_run(r"\[" + text + r"\]")
+            else:
+                add_notation(paragraph, text.strip(), markush=markush, max_width=446)
         num = paragraph._p.get_or_add_pPr().get_or_add_numPr()
         num.get_or_add_ilvl().val = 0
         num.get_or_add_numId().val = num_id
@@ -197,23 +249,40 @@ def _add_results(document, activity_table: ActivityTable, legend=()):
     if legend:
         document.add_paragraph("User-defined activity categories")
         for rule in legend:
-            document.add_paragraph(rule)
+            add_notation(document.add_paragraph(), rule)
         document.add_paragraph("An interval or bound is classified only when it fits entirely within one category.")
+    _add_table(document, columns, display_activity_rows(rows))
+
+
+def _add_markush_tables(document, formula):
+    positions = formula["positions"]
+    for start in range(0, len(positions), 5):
+        if start:
+            gap = document.add_paragraph()
+            gap.paragraph_format.line_spacing = Pt(4)
+            gap.paragraph_format.space_after = Pt(0)
+        stop = start + 5
+        columns = ["Compound", *positions[start:stop]]
+        rows = [[row[0], *row[start + 1:stop + 1]] for row in formula["rows"]]
+        _add_table(document, columns, rows, markush=True)
+
+
+def _add_table(document, columns, rows, *, markush=False):
     table = document.add_table(rows=0, cols=len(columns))
     table.style = "Table Grid"
     table.autofit = False
     section = document.sections[0]
     width = section.page_width - section.left_margin - section.right_margin
-    ratios = (0.18, 0.11, 0.16, 0.16, 0.19, 0.20) if len(columns) == 6 else [1 / len(columns)] * len(columns)
+    ratios = (0.18, 0.11, 0.16, 0.16, 0.19, 0.20) if len(columns) == 6 and not markush else [1 / len(columns)] * len(columns)
     for column, ratio in zip(table.columns, ratios, strict=True):
         column.width = Emu(round(width * ratio))
-    for index, values in enumerate([columns] + display_activity_rows(rows)):
+    for index, values in enumerate([columns, *rows]):
         row = table.add_row()
         properties = row._tr.get_or_add_trPr()
         properties.append(OxmlElement("w:cantSplit"))
         if index == 0:
             properties.append(OxmlElement("w:tblHeader"))
-        for cell, value, ratio in zip(row.cells, values, ratios, strict=True):
+        for column_index, (cell, value, ratio) in enumerate(zip(row.cells, values, ratios, strict=True)):
             cell.width = Emu(round(width * ratio))
             if index == 0:
                 shading = OxmlElement("w:shd")
@@ -221,7 +290,11 @@ def _add_results(document, activity_table: ActivityTable, legend=()):
                 cell._tc.get_or_add_tcPr().append(shading)
             paragraph = cell.paragraphs[0]
             paragraph.style = "Patent Table"
-            paragraph.add_run(value).bold = index == 0
+            if index == 0 or (not markush and column_index >= 2):
+                add_notation(paragraph, value, markush=markush, bold=index == 0,
+                             max_width=max(16, cell.width.pt - 12))
+            else:
+                paragraph.add_run(value)
 
 
 def _add_structures(document, compounds: list):
@@ -250,7 +323,13 @@ def _add_formula(document, report, patent_data=None, content=""):
             description += f" The variable substitution positions are {positions}."
     if description not in content:
         for paragraph in description.split("\n\n"):
-            document.add_paragraph(paragraph)
+            add_notation(document.add_paragraph(), paragraph, markush=True)
+
+
+def _add_display_equation(document, expression):
+    paragraph = document.add_paragraph(style="Patent Equation")
+    if not add_latex(paragraph, expression, display=True):
+        paragraph.add_run(r"\[" + expression + r"\]")
 
 
 def _add_molecule_picture(document, molecule, caption):
@@ -263,7 +342,7 @@ def draw_scaffold(smiles: str) -> bytes:
         raise ValueError("Проверенный каркас формулы не удалось открыть для рисунка.")
     for atom in core.GetAtoms():
         if atom.GetAtomicNum() == 0:
-            atom.SetProp("atomLabel", f"R{atom.GetAtomMapNum()}")
+            atom.SetProp("atomLabel", f"R<sub>{atom.GetAtomMapNum()}</sub>")
     return _molecule_png(core)
 
 

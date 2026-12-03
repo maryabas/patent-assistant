@@ -36,7 +36,7 @@ if errorlevel 1 (
     echo This .venv does not open. Rename it to .venv-old and run this file again.
     goto failed
 )
-"%APP_PYTHON%" -c "import streamlit, rdkit, pandas, openpyxl, docx, openai, dotenv, reportlab, xlrd" >nul 2>&1
+"%APP_PYTHON%" -c "import streamlit, rdkit, pandas, openpyxl, docx, openai, dotenv, reportlab, xlrd, matplotlib" >nul 2>&1
 if errorlevel 1 (
     echo Installing dependencies. The first run needs Internet access...
     "%APP_PYTHON%" -m pip install --only-binary=lxml -r requirements.txt

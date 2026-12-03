@@ -137,6 +137,10 @@ def test_grouped_formulas_are_preserved_by_draft_and_export():
     assert abs(word.sections[0].page_width.mm - 210) < 0.02
     assert abs(word.sections[0].page_height.mm - 297) < 0.02
     assert sum(paragraph.style.name == "Patent Claim" for paragraph in word.paragraphs) == 3
+    first_formula = report.formulas[0]
+    assert [cell.text for cell in word.tables[0].rows[0].cells] == ["Compound", *first_formula["positions"][:5]]
+    assert [cell.text for cell in word.tables[0].rows[1].cells] == list(first_formula["rows"][0][:6])
+    assert [cell.text for cell in word.tables[1].rows[1].cells] == [first_formula["rows"][0][0], *first_formula["rows"][0][6:]]
     assert len(word.tables[-1].rows) == 16
     assert docx_to_pdf(raw).startswith(b"%PDF")
 

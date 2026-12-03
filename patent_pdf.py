@@ -1,3 +1,4 @@
+from base64 import b64encode
 import io
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ from docx.shared import Emu
 from docx.table import Table
 from docx.text.paragraph import Paragraph as WordParagraph
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
@@ -36,23 +37,31 @@ def docx_to_pdf(docx_data: bytes) -> bytes:
     )
     _register_font()
 
-    body = ParagraphStyle("Patent Body", fontName=FONT_NAME, fontSize=12, leading=18, spaceAfter=6)
+    body = ParagraphStyle("Patent Body", fontName=FONT_NAME, fontSize=12, leading=18,
+                          spaceAfter=6, alignment=TA_JUSTIFY, autoLeading="max")
     styles = {
-        "Title": ParagraphStyle("Patent Title", parent=body, fontSize=16, leading=21, keepWithNext=True),
-        "Heading 1": ParagraphStyle("Patent Header", parent=body, fontSize=14, leading=19,
-                                    spaceBefore=9, keepWithNext=True),
-        "Heading 2": ParagraphStyle("Patent Subheader", parent=body, spaceBefore=8, keepWithNext=True),
+        "Title": ParagraphStyle("Patent Title", parent=body, fontSize=16, leading=20,
+                                alignment=TA_CENTER, keepWithNext=True),
+        "Heading 1": ParagraphStyle("Patent Header", parent=body, fontSize=14, leading=17.5,
+                                    alignment=TA_LEFT, spaceBefore=9, keepWithNext=True),
+        "Heading 2": ParagraphStyle("Patent Subheader", parent=body, leading=15,
+                                    alignment=TA_LEFT, spaceBefore=9, keepWithNext=True),
         "Patent Caption": ParagraphStyle("Patent Caption", parent=body, fontSize=10, leading=12,
-                                         alignment=TA_CENTER),
-        "Patent Note": ParagraphStyle("Patent Note", parent=body, fontSize=10, leading=12, keepWithNext=True),
-        "Patent Table": ParagraphStyle("Patent Table", parent=body, fontSize=10, leading=12, spaceAfter=0),
+                                         alignment=TA_CENTER, spaceAfter=3),
+        "Patent Equation": ParagraphStyle("Patent Equation", parent=body, alignment=TA_CENTER),
+        "Patent Note": ParagraphStyle("Patent Note", parent=body, fontSize=10, leading=12,
+                                      alignment=TA_LEFT, keepWithNext=True),
+        "Patent Table": ParagraphStyle("Patent Table", parent=body, fontSize=10, leading=12,
+                                       alignment=TA_LEFT, spaceAfter=0),
         "Patent Claim": ParagraphStyle("Patent Claim", parent=body, leftIndent=21, bulletIndent=0,
                                        bulletFontName=FONT_NAME, bulletFontSize=12),
     }
 
-    def paragraph(text, style=None, bullet=None, *, bold=False):
-        html = escape(text).replace("\n", "<br/>")
-        if bold or style in {"Title", "Heading 1", "Heading 2"}:
+    def paragraph(block, bullet=None):
+        style = block.style.name
+        inline_width = pdf.width - 12 - (21 if bullet else 0)
+        html = "".join(_run_markup(run, word, inline_width) for run in block.runs)
+        if style in {"Title", "Heading 1", "Heading 2"}:
             html = f"<b>{html}</b>"
         return Paragraph(html, styles.get(style, body), bulletText=bullet)
 
@@ -63,27 +72,30 @@ def docx_to_pdf(docx_data: bytes) -> bytes:
             block = WordParagraph(element, word)
             if block.paragraph_format.page_break_before and flow:
                 flow.append(PageBreak())
-            for inline in element.xpath(".//wp:inline"):
-                picture = _inline_image(inline, word, pdf.width - 12)
-                if picture is not None:
-                    flow.append(picture)
-            if block.text.strip():
+            images = element.xpath(".//wp:inline")
+            if block.style.name in {"Patent Figure", "Patent Equation"} and images:
+                for inline in images:
+                    picture = _inline_image(inline, word, pdf.width - 12)
+                    if picture is not None:
+                        picture.keepWithNext = block.style.name == "Patent Figure"
+                        picture.spaceBefore = 3 if block.style.name == "Patent Equation" else 0
+                        picture.spaceAfter = 6 if block.style.name == "Patent Equation" else 3
+                        flow.append(picture)
+            elif block.text.strip() or images:
                 bullet = None
                 if block.style.name == "Patent Claim":
                     claim_number += 1
                     bullet = f"{claim_number}."
-                flow.append(paragraph(block.text, block.style.name, bullet))
+                flow.append(paragraph(block, bullet))
         elif element.tag == qn("w:tbl"):
             table = Table(element, word)
             header = table.rows[0]._tr.xpath("./w:trPr/w:tblHeader") if table.rows else []
-            data = [
-                [paragraph(cell.text, "Patent Table", bold=bool(header) and index == 0) for cell in row.cells]
-                for index, row in enumerate(table.rows)
-            ]
+            data = [[[paragraph(block) for block in cell.paragraphs] for cell in row.cells] for row in table.rows]
             if data and data[0]:
                 widths = [column.width.pt for column in table.columns]
                 scale = (pdf.width - 12) / sum(widths)
                 rows = LongTable(data, colWidths=[width * scale for width in widths], repeatRows=bool(header))
+                rows.spaceAfter = 6
                 rows.setStyle(TableStyle([
                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F2F2F2")),
                     ("GRID", (0, 0), (-1, -1), 0.4, colors.black),
@@ -100,7 +112,29 @@ def docx_to_pdf(docx_data: bytes) -> bytes:
     return output.getvalue()
 
 
-def _inline_image(inline, word, available_width):
+def _run_markup(run, word, available_width):
+    text = escape(run.text).replace("\n", "<br/>")
+    if run.font.subscript:
+        text = f'<sub rise="20%" size="70%">{text}</sub>'
+    elif run.font.superscript:
+        text = f'<super rise="32%" size="70%">{text}</super>'
+    if run.bold:
+        text = f"<b>{text}</b>"
+    if run.italic:
+        text = f"<i>{text}</i>"
+    for inline in run._r.xpath(".//wp:inline"):
+        picture = _image_data(inline, word, available_width)
+        if picture:
+            data, width, height = picture
+            lowered = run._r.xpath("./w:rPr/w:position/@w:val")
+            baseline = float(lowered[0]) / 2 if lowered else 0
+            encoded = b64encode(data).decode("ascii")
+            text += (f'<img src="data:image/png;base64,{encoded}" width="{width:.2f}" '
+                     f'height="{height:.2f}" valign="{baseline:.2f}"/>')
+    return text
+
+
+def _image_data(inline, word, available_width):
     blips = inline.xpath(".//a:blip")
     extent = inline.find(qn("wp:extent"))
     if not blips or extent is None:
@@ -109,9 +143,16 @@ def _inline_image(inline, word, available_width):
     width = Emu(int(extent.get("cx"))).pt
     height = Emu(int(extent.get("cy"))).pt
     scale = min(1, available_width / width)
-    image = Image(io.BytesIO(part.blob), width=width * scale, height=height * scale)
+    return part.blob, width * scale, height * scale
+
+
+def _inline_image(inline, word, available_width):
+    picture = _image_data(inline, word, available_width)
+    if picture is None:
+        return None
+    data, width, height = picture
+    image = Image(io.BytesIO(data), width=width, height=height)
     image.hAlign = "CENTER"
-    image.keepWithNext = True
     return image
 
 
@@ -119,21 +160,23 @@ def _register_font() -> None:
     if FONT_NAME in pdfmetrics.getRegisteredFontNames():
         return
     windows = os.getenv("WINDIR")
-    font_pairs = [
-        (Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"),
-         Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf")),
-        (Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
-         Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf")),
-        (Path("/System/Library/Fonts/Supplemental/Times New Roman.ttf"),
-         Path("/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf")),
+    fonts = [
+        (Path("/System/Library/Fonts/Supplemental"),
+         ("Times New Roman.ttf", "Times New Roman Bold.ttf", "Times New Roman Italic.ttf", "Times New Roman Bold Italic.ttf")),
+        (Path("/usr/share/fonts/truetype/msttcorefonts"), ("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf")),
+        (Path("/usr/share/fonts/truetype/liberation2"),
+         tuple(f"LiberationSerif-{style}.ttf" for style in ("Regular", "Bold", "Italic", "BoldItalic"))),
+        (Path("/usr/share/fonts/truetype/liberation"),
+         tuple(f"LiberationSerif-{style}.ttf" for style in ("Regular", "Bold", "Italic", "BoldItalic"))),
+        (Path("/usr/share/fonts/truetype/dejavu"),
+         ("DejaVuSerif.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSerif-Italic.ttf", "DejaVuSerif-BoldItalic.ttf")),
+        (Path(reportlab.__file__).with_name("fonts"), ("Vera.ttf", "VeraBd.ttf", "VeraIt.ttf", "VeraBI.ttf")),
     ]
     if windows:
-        folder = Path(windows) / "Fonts"
-        font_pairs.insert(0, (folder / "times.ttf", folder / "timesbd.ttf"))
-    fallback = Path(reportlab.__file__).with_name("fonts")
-    font_pairs.append((fallback / "Vera.ttf", fallback / "VeraBd.ttf"))
-    regular, bold = next(paths for paths in font_pairs if all(path.is_file() for path in paths))
-    pdfmetrics.registerFont(TTFont(FONT_NAME, str(regular)))
-    pdfmetrics.registerFont(TTFont(FONT_NAME + "Bold", str(bold)))
+        fonts.insert(0, (Path(windows) / "Fonts", ("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf")))
+    families = [tuple(folder / name for name in names) for folder, names in fonts]
+    paths = next(paths for paths in families if all(path.is_file() for path in paths))
+    for suffix, path in zip(("", "Bold", "Italic", "BoldItalic"), paths, strict=True):
+        pdfmetrics.registerFont(TTFont(FONT_NAME + suffix, str(path)))
     pdfmetrics.registerFontFamily(FONT_NAME, normal=FONT_NAME, bold=FONT_NAME + "Bold",
-                                  italic=FONT_NAME, boldItalic=FONT_NAME + "Bold")
+                                  italic=FONT_NAME + "Italic", boldItalic=FONT_NAME + "BoldItalic")

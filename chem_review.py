@@ -280,11 +280,11 @@ def _assemble(scaffold, molecule, match, variable_atoms, groups):
 def _draw_formula(scaffold, variable_atoms, sites):
     diagram = Chem.RWMol(scaffold)
     for index, label in variable_atoms.items():
-        diagram.GetAtomWithIdx(index).SetProp("atomLabel", label)
+        diagram.GetAtomWithIdx(index).SetProp("atomLabel", f"{label[0]}<sub>{label[1:]}</sub>")
     for indices, label in sites.items():
         for index in indices:
             attachment = diagram.AddAtom(Chem.Atom(0))
-            diagram.GetAtomWithIdx(attachment).SetProp("atomLabel", f"{label}:{index + 1}")
+            diagram.GetAtomWithIdx(attachment).SetProp("atomLabel", f"{label[0]}<sub>{label[1:]}</sub>:{index + 1}")
             diagram.AddBond(index, attachment, Chem.BondType.UNSPECIFIED)
     diagram.UpdatePropertyCache(strict=False)
     rdDepictor.Compute2DCoords(diagram)

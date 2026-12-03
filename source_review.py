@@ -3,8 +3,11 @@ from decimal import Decimal
 import re
 
 from parser import EXPLICIT_ID_HEADERS, normalize_label, normalize_source_id
-from patent_activity import VALUE
+from patent_activity import RANGE, VALUE
 from patent_data import CATEGORY_SUFFIX, normalized_activity_table, parse_assay_label
+
+
+EMPTY_RESULT = {"", "-", "—", "–", "н/д", "n/a"}
 
 
 def _assay_key(label):
@@ -40,7 +43,18 @@ def _note_result_rows(lines):
             if assays:
                 yield index, "", ()
         elif assays:
-            yield index, normalize_source_id(source_id), zip(assays, cells)
+            if separator == "|" and re.fullmatch(r"[:\-]+", source_id):
+                yield index, "", ()
+                continue
+            mapped = list(zip(assays, cells))
+            read_results = [cell for (_, parameter, unit), cell in mapped if parameter and unit]
+            if (source_id and read_results
+                    and all(cell.casefold() in EMPTY_RESULT or VALUE.fullmatch(cell) or RANGE.fullmatch(cell)
+                            for cell in read_results)):
+                yield index, normalize_source_id(source_id), mapped
+            else:
+                # This can be the heading of a protocol table following a result table.
+                assays = []
 
 
 def _note_results(biology):
@@ -55,8 +69,7 @@ def _note_results(biology):
 def without_result_tables(biology):
     lines = biology.splitlines()
     result_rows = {index for index, _, _ in _note_result_rows(lines)}
-    return "\n".join(line for index, line in enumerate(lines)
-                     if index not in result_rows and not line.lstrip().startswith("|")).strip()
+    return "\n".join(line for index, line in enumerate(lines) if index not in result_rows).strip()
 
 
 def _value_key(value):
@@ -98,7 +111,8 @@ def check_activity_sources(activity, compounds, biology):
             if column.endswith(CATEGORY_SUFFIX) or not spec[1] or not spec[2]:
                 continue
             value = row[index]
-            expected = note_results.get((normalize_source_id(row[1]), spec), set())
+            source_ids = {normalize_source_id(row[1]), normalize_source_id(compound["original_id"])}
+            expected = set().union(*(note_results.get((identity, spec), set()) for identity in source_ids))
             if not expected or _value_key(value) is None:
                 continue
             if {_value_key(item) for item in expected} != {_value_key(value)}:

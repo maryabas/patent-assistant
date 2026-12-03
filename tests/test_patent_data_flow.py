@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from docx import Document
 
+from chem_review import grouped_markush, propose_groups
 from document_language import CYRILLIC
 from llm_service import YandexQwenService
 from parser import DataParser
@@ -26,6 +27,8 @@ from patent_data import (
 from patent_draft import start_draft
 from patent_generator import PatentWorkflow
 from patent_markush import analyse_markush
+from patent_pdf import docx_to_pdf
+from patent_schemes import scheme_positions
 from patent_validation import build_validation
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -260,7 +263,7 @@ def test_continued_synthesis_note_is_grouped_with_its_final_stage():
     tasks = [task for task in run.tasks if task.note_source_id == "Compound 7"]
     assert len(tasks) == 1
     assert tasks[0].has_continuation
-    assert "Final step" in tasks[0].prompt
+    assert "Final step" in tasks[0].verified_text
     assert remove_false_synthesis_gap(
         "The final step is not described. The product was obtained."
     ) == "The product was obtained."
@@ -288,12 +291,8 @@ def test_actual_compound_7_note_is_complete_in_one_task():
     tasks = [task for task in run.tasks if task.note_source_id == "Compound 7"]
     assert len(tasks) == 1
     assert tasks[0].has_continuation
-    for chunk in chunks:
-        narrative, analytical = split_analytical_content(chunk.text)
-        assert narrative in tasks[0].prompt
-        for note in analytical:
-            assert note in tasks[0].analytical_notes
-            assert note not in tasks[0].prompt
+    assert tasks[0].verified_text == "\n\n".join(chunk.text for chunk in chunks)
+    assert tasks[0].source_synthesis
 
 
 @pytest.mark.skipif(not HAS_SOURCE_DATA, reason="source data files are not present")
@@ -339,11 +338,7 @@ def test_actual_multi_part_notes_keep_all_source_stages_in_tasks():
         chunks = [chunk for chunk in data.synthesis_notes if chunk.source_id == source_id]
         tasks = [task for task in run.tasks if task.note_source_id == f"Compound {source_id}"]
         assert len(tasks) == 1
-        for chunk in chunks:
-            narrative, analytical = split_analytical_content(chunk.text)
-            assert narrative in tasks[0].prompt
-            for note in analytical:
-                assert note in tasks[0].analytical_notes
+        assert tasks[0].verified_text == "\n\n".join(chunk.text for chunk in chunks)
 
 
 def test_synthesis_stages_and_analytical_data_are_preserved():
@@ -370,15 +365,15 @@ def test_synthesis_stages_and_analytical_data_are_preserved():
     run = start_draft([], synthesis, "", evidence, patent_data=data)
     tasks = [task for task in run.tasks if task.note_source_id == "Compound 7"]
     assert len(tasks) == 1
-    assert "Stage one" in tasks[0].prompt
-    assert "Stage two" in tasks[0].prompt
-    assert "LC–MS" not in tasks[0].prompt
-    assert any("LC–MS" in note for note in tasks[0].analytical_notes)
+    source = tasks[0].verified_text
+    assert source.index("Stage one") < source.index("Stage two") < source.index("LC–MS")
 
     run.advance(FakeService(), lambda message: None)
     assert run.error == ""
 
     examples = run.sections()["EXAMPLES"]
+    assert not CYRILLIC.search(examples)
+    assert examples.index("Stage one") < examples.index("Stage two") < examples.index("LC–MS")
     assert "[M+H]" in examples
     assert "445,2" in examples
     assert "9,24" in examples
@@ -390,16 +385,23 @@ def test_actual_source_analytical_values_survive_in_examples():
     records = DataParser.parse_tabular(XLSX.read_bytes(), XLSX.name)
     compounds = PatentWorkflow.unify_compounds(structures, records)
     activity = PatentWorkflow.build_activity_table(compounds)
-    report = analyse_markush(compounds, "")
-    synthesis = DataParser.parse_note(SYNTH_NOTE.read_bytes(), SYNTH_NOTE.name)
+    report = grouped_markush(compounds, propose_groups(compounds)[1])
+    synthesis, schemes = DataParser.parse_synthesis(SYNTH_NOTE.read_bytes(), SYNTH_NOTE.name)
     data = build_patent_data(
         compounds, activity, synthesis, "", markush_report=report, records_count=len(records),
+        synthesis_schemes=schemes,
     )
 
     run = start_draft([], synthesis, "", {}, patent_data=data)
     run.advance(FakeService(), lambda message: None)
-    assert run.error == ""
-    examples = run.sections()["EXAMPLES"]
+    assert run.complete, run.error
+    sections = run.sections()
+    examples = sections["EXAMPLES"]
+    assert not CYRILLIC.search(examples)
+    assert len(schemes) == 59
+    assert len({scheme.content for scheme in schemes}) == 24
+    assert [marker for _, marker in scheme_positions(examples)] == [scheme.marker for scheme in schemes]
+    assert len({heading for heading, _ in scheme_positions(examples)}) == 12
 
     analytical = [
         note
@@ -412,6 +414,15 @@ def test_actual_source_analytical_values_survive_in_examples():
         match = re.search(r"\[M\+H\][⁺+]?\s*([\d,]+)", note)
         assert match is not None
         assert match.group(1) in examples
+
+    output = BytesIO()
+    PatentWorkflow.export_to_docx(sections, output, patent_data=data, activity_table=run.translated_table)
+    doc = Document(BytesIO(output.getvalue()))
+    assert len(doc.inline_shapes) == 80
+    assert [p.text for p in doc.paragraphs if p.text.startswith("Scheme ")] == [s.caption for s in schemes]
+    assert not any(CYRILLIC.search(text) for text in doc.element.body.xpath(".//w:t/text()"))
+    assert len(doc.tables[-1].rows) == 16
+    assert docx_to_pdf(output.getvalue()).startswith(b"%PDF-")
 
 
 @pytest.mark.skipif(not HAS_SOURCE_DATA, reason="source data files are not present")

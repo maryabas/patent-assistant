@@ -1,11 +1,14 @@
 """Reproduce the two public-patent checks with the original attachments."""
 import io
+import json
 import os
 from pathlib import Path
+import re
 
 from docx import Document
 import pytest
 
+from document_language import CYRILLIC
 from parser import DataParser
 from patent_activity import with_activity_categories
 from patent_cases import CASE_FILES, CaseFile, load_case
@@ -16,7 +19,7 @@ from patent_generator import PatentWorkflow
 from patent_markush import analyse_markush
 from patent_pdf import docx_to_pdf
 from patent_validation import build_validation
-from source_review import check_activity_sources, remove_redundant_units
+from source_review import check_activity_sources, remove_redundant_units, without_result_tables
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,12 +73,29 @@ def test_word_results_are_checked_and_excluded_from_generation_context():
     assert [chunk.text for chunk in data.biology_notes] == ["Assay conditions are described here."]
 
 
+def test_filter_keeps_markdown_protocol_table_after_result_table():
+    results = "| Compound | Target IC50 nM |\n| --- | --- |\n| A1 | 10 |"
+    protocol = "| Stage | Incubation |\n| --- | --- |\n| Readout | 20 min |"
+    assert without_result_tables(results + "\n\n" + protocol) == protocol
+
+
+def test_biology_only_results_survive_as_source_text_when_no_separate_table_exists():
+    note = "| Compound | Target IC50 nM |\n| --- | --- |\n| A1 | 10 |"
+    data = build_patent_data([], ([], []), "", note)
+    assert [chunk.text for chunk in data.biology_notes] == [note]
+    draft = start_draft([], "", note, {}, patent_data=data)
+    task, = [task for task in draft.tasks if task.heading.startswith("Biological Assay Protocol")]
+    assert task.verified_text == note
+
+
 class LocalTransport:
     """Supply only test prose. All structures and measurements come from attachments."""
     def complete(self, system, prompt, max_completion_tokens, task):
         return "Structural records are provided in the following sections."
 
     def generate_json(self, system, prompt, max_completion_tokens, task):
+        if task == "Перевод документа на английский":
+            return {key: re.sub(CYRILLIC, "x", value) for key, value in json.loads(prompt).items()}
         assert task == "FRONT MATTER"
         return {"TECHNICAL FIELD": "The disclosed subject matter concerns medicinal chemistry.",
                 "BACKGROUND": "The assay context is documented in the source materials."}
@@ -133,10 +153,11 @@ def test_public_files_reach_word_and_pdf(kind, tmp_path):
     assert run.tasks[-1].section == "SUMMARY"
     if kind == "WO":
         assert any(task.label == "SHARED SOURCE PROCEDURES" for task in run.tasks)
-    assert any(task.analytical_notes for task in run.tasks)
+    assert any(task.source_synthesis and re.search(r"LC.?MS|NMR|ЯМР", task.verified_text, re.I) for task in run.tasks)
     run.advance(LocalTransport(), lambda _: None)
     assert run.complete, run.error
     sections = run.sections()
+    assert not any(CYRILLIC.search(text) for text in sections.values())
     assert len(parse_claims_text(sections["CLAIMS"])) > 1
     assert build_validation(data, sections, complete=True).ok
     out = io.BytesIO()

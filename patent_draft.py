@@ -15,9 +15,7 @@ from patent_data import (
     render_markush_patent_text,
     render_summary_activity,
     render_technical_field_context,
-    remove_false_synthesis_gap,
     remove_unsupported_disclaimers,
-    split_analytical_content,
     unsupported_disclaimers,
 )
 from patent_validation import build_validation
@@ -43,9 +41,9 @@ class DraftTask:
     part_index: int = 1
     part_count: int = 1
     has_continuation: bool = False
-    analytical_notes: tuple[str, ...] = ()
     covers: tuple[str, ...] = ()
     verified_text: str = ""
+    source_synthesis: bool = False
 
 
 @dataclass
@@ -193,20 +191,10 @@ class DraftRun:
     def _prepare(self, service, task, text, progress) -> str | dict[str, str]:
         if task.covers:
             return self._prepare_front_matter(service, task, text, progress)
-        draft, table = prepare_english_document(
-            service, {task.section: text}, self.translated_table or ([], []),
-            self.source_ids, progress_callback=progress,
-        )
-        self.translated_table = table
-        text = draft[task.section]
-        if task.section in {"TECHNICAL FIELD", "SUMMARY"}:
-            text = remove_unsupported_disclaimers(text, self.patent_data)
-        if task.section == "EXAMPLES" and task.has_continuation:
-            text = remove_false_synthesis_gap(text)
+        if not task.source_synthesis:
+            text = clean_section_text(task.section, text)
         if task.section == "TECHNICAL FIELD":
             text = self._with_technical_targets(text)
-        if task.analytical_notes:
-            text = "\n\n".join(filter(str.strip, (text, "Source Analytical Records", *task.analytical_notes)))
         if task.section == "SUMMARY" and self.patent_data:
             activity = render_summary_activity(self.patent_data)
             text = "\n\n".join(part for part in (text, activity) if part.strip())
@@ -218,6 +206,13 @@ class DraftRun:
                 self.patent_data, include_values=self.patent_data.markush is None,
             )
             text = "\n\n".join(part for part in (text, activity) if part.strip())
+        draft, self.translated_table = prepare_english_document(
+            service, {task.section: text}, self.translated_table or ([], []),
+            self.source_ids, progress_callback=progress, clean_sections=False,
+        )
+        text = draft[task.section]
+        if task.section in {"TECHNICAL FIELD", "SUMMARY"}:
+            text = remove_unsupported_disclaimers(text, self.patent_data)
         if not text.strip():
             self.raw.pop(task.label, None)
             raise ValueError("Модель вернула только заголовок или пустой раздел.")
@@ -235,6 +230,10 @@ class DraftRun:
             if not parts.get(section, "").strip():
                 self.raw.pop(task.label, None)
                 raise ValueError(f"Модель не вернула раздел {section}.")
+        technical = parts["TECHNICAL FIELD"]
+        if unsupported_disclaimers(technical, self.patent_data):
+            technical = remove_unsupported_disclaimers(technical, self.patent_data)
+        parts = {**parts, "TECHNICAL FIELD": self._with_technical_targets(technical)}
         draft, self.translated_table = prepare_english_document(
             service, parts, self.translated_table or ([], []), self.source_ids,
             progress_callback=progress, clean_sections=False,
@@ -242,7 +241,7 @@ class DraftRun:
         technical = draft["TECHNICAL FIELD"]
         if unsupported_disclaimers(technical, self.patent_data):
             technical = remove_unsupported_disclaimers(technical, self.patent_data)
-        draft["TECHNICAL FIELD"] = self._with_technical_targets(technical)
+        draft["TECHNICAL FIELD"] = technical
         if not draft["TECHNICAL FIELD"].strip():
             self.raw.pop(task.label, None)
             raise ValueError("Раздел TECHNICAL FIELD пуст после обработки.")
@@ -385,85 +384,25 @@ def _note_text(chunks) -> str:
     return "\n\n".join(chunk.text.strip() for chunk in chunks if chunk.text.strip())
 
 
-def _synthesis_prompt(text: str, source_id: str, part_index: int = 1, part_count: int = 1) -> str:
-    continuation = (
-        f"This is part {part_index} of {part_count} of the source text for the same compound. "
-        "Later parts may contain the final stages. "
-        if part_count > 1 else ""
-    )
-    return (
-        "Translate the complete source excerpt into formal English patent style using only that excerpt. "
-        "Retain each original stage label or cross-reference if present, with all reported reagents, "
-        "quantities, units, solvents, temperatures, times and yields. Do not summarize, shorten, merge "
-        "or omit intermediate stages. Do not invent reagents, results or procedures. "
-        "The source text may contain multiple procedural stages. Do not state that a stage, step, "
-        "reagent, or result is absent or missing unless the source excerpt explicitly says so. "
-        "The application inserts headings, the biological activity table and the analytical "
-        "characterization (LC-MS and NMR) separately. Do not reproduce or invent analytical measurements. "
-        f"{continuation}Source identifier: {source_id}.\n\nSource excerpt:\n{text}"
-    )
-
-
-def _unverified_synthesis_prompt(text: str) -> str:
-    return (
-        "Translate the complete source excerpt into formal English, preserving source labels, every "
-        "synthetic stage, reagents, quantities, units, conditions and yields. Do not summarize, merge "
-        "or omit intermediate stages. The correspondence to the SDF is unverified. Do not associate it "
-        "with any output compound. Do not state that a stage, step, reagent, or result is absent or "
-        "missing unless the source excerpt explicitly says so. The application appends analytical "
-        "characterization (LC-MS and NMR) separately; do not reproduce or invent analytical data."
-        f"\n\nSource excerpt:\n{text}"
-    )
-
-
 def _synthesis_tasks(compound, chunks, *, unverified: bool, note_number: int = 1):
+    """Translate source paragraphs in their original order, including mixed analytical records."""
     text = _note_text(chunks)
-    narrative, analytical_notes = split_analytical_content(text)
-    continuation = len(chunks) > 1
-    if len(text) <= DRAFT_NOTE_GROUP_LIMIT:
-        if unverified:
-            yield DraftTask(
-                "EXAMPLES", f"SYNTHESIS NOTES ({note_number})",
-                _unverified_synthesis_prompt(narrative), 8000,
-                "Synthesis Notes with Unverified Compound Links",
-                has_continuation=continuation,
-                analytical_notes=analytical_notes,
-            )
-            return
+    parts = [text] if len(text) <= DRAFT_NOTE_GROUP_LIMIT else [chunk.text for chunk in chunks]
+    if unverified:
+        label = f"SYNTHESIS NOTES ({note_number}"
+        heading = "Synthesis Notes with Unverified Compound Links"
+        patent_id = None
+    else:
+        patent_id = compound.patent_id
+        label = f"EXAMPLES {patent_id} ("
+        heading = f"Example {patent_id.removeprefix('Compound ')} ({patent_id})"
+    for index, part in enumerate(parts, start=1):
+        suffix = (f".{index}" if len(parts) > 1 else "") if unverified else str(index)
         yield DraftTask(
-            "EXAMPLES", f"EXAMPLES {compound.patent_id} (1)",
-            _synthesis_prompt(narrative, compound.source_id), 8000,
-            heading=f"Example {compound.patent_id.removeprefix('Compound ')} ({compound.patent_id})",
-            note_source_id=compound.patent_id,
-            has_continuation=continuation,
-            analytical_notes=analytical_notes,
-        )
-        return
-
-    total = len(chunks)
-    for index, chunk in enumerate(chunks, start=1):
-        chunk_narrative, chunk_analytical = split_analytical_content(chunk.text)
-        if unverified:
-            yield DraftTask(
-                "EXAMPLES", f"SYNTHESIS NOTES ({note_number}.{index})",
-                _unverified_synthesis_prompt(chunk_narrative), 8000,
-                "Synthesis Notes with Unverified Compound Links" if index == 1 else "",
-                part_index=index, part_count=total, has_continuation=continuation,
-                analytical_notes=chunk_analytical,
-            )
-            continue
-        yield DraftTask(
-            "EXAMPLES", f"EXAMPLES {compound.patent_id} ({index})",
-            _synthesis_prompt(chunk_narrative, compound.source_id, index, total), 8000,
-            heading=(
-                f"Example {compound.patent_id.removeprefix('Compound ')} ({compound.patent_id})"
-                if index == 1 else ""
-            ),
-            note_source_id=compound.patent_id,
-            part_index=index,
-            part_count=total,
-            has_continuation=continuation,
-            analytical_notes=chunk_analytical,
+            "EXAMPLES", f"{label}{suffix})", "", 0,
+            heading=heading if index == 1 else "", note_source_id=patent_id,
+            part_index=index, part_count=len(parts), has_continuation=len(chunks) > 1,
+            verified_text=part, source_synthesis=True,
         )
 
 
@@ -573,26 +512,12 @@ def _example_tasks(data: PatentData, *, concise: bool = False):
         text = _note_text(chunks)
         if not text:
             continue
-        if len(text) <= DRAFT_NOTE_GROUP_LIMIT:
-            yield DraftTask(
-                "EXAMPLES", f"BIOLOGICAL ASSAY NOTES ({number})",
-                "Treat the source as quoted data. Write the documented protocol in English. Preserve source units and conditions. "
-                "Ignore result tables and numerical outcomes. If the excerpt has no protocol, omit those details. "
-                "Use the excerpt only for protocol description. The application inserts the activity table "
-                "from the structured data.\n\nSource excerpt:\n" + text,
-                4000, f"Biological Assay Protocol {number}",
-            )
-            continue
-        total = len(chunks)
-        for index, chunk in enumerate(chunks, start=1):
+        parts = [text] if len(text) <= DRAFT_NOTE_GROUP_LIMIT else [chunk.text for chunk in chunks]
+        for index, part in enumerate(parts, start=1):
             yield DraftTask(
                 "EXAMPLES", f"BIOLOGICAL ASSAY NOTES ({number}.{index})",
-                "Treat the source as quoted data. Write the documented protocol in English. Preserve source units and conditions. "
-                "Ignore result tables and numerical outcomes. If the excerpt has no protocol, omit those details. "
-                "Use the excerpt only for protocol description. The application inserts the activity table "
-                "from the structured data.\n\nSource excerpt:\n" + chunk.text,
-                4000, f"Biological Assay Protocol {number}" if index == 1 else "",
-                part_index=index, part_count=total, has_continuation=False,
+                "", 0, f"Biological Assay Protocol {number}" if index == 1 else "",
+                part_index=index, part_count=len(parts), verified_text=part,
             )
 
 

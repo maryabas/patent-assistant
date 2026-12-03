@@ -150,7 +150,8 @@ class PatentWorkflow:
         title: str = "DRAFT INTERNATIONAL PATENT APPLICATION",
         markush: dict | None = None,
         patent_data=None,
+        english_only: bool = True,
     ) -> None:
         export_patent_docx(draft_sections, filepath, activity_table=activity_table,
                            compounds=compounds, title=title, markush=markush,
-                           patent_data=patent_data)
+                           patent_data=patent_data, english_only=english_only)

@@ -2,6 +2,8 @@ from io import BytesIO
 
 import pandas as pd
 import pytest
+from docx import Document
+from docx.oxml import OxmlElement
 from rdkit import Chem
 
 from parser import DataParser, normalize_label
@@ -85,6 +87,40 @@ def test_sdf_text_recovery_does_not_pair_fields_across_records():
     assert compounds[0]["recovered_from_smiles"]
 
 
+def test_sdf_recovers_parts_of_mixed_file_and_reports_unrecoverable_record():
+    valid = _make_sdf([("First", "CCO", {"ID": "A1", "IC50 nM": "0.0520"})])
+    damaged = (b"Broken\n> <Compound_No>\nA2\n\n> <SMILES>\nCCN\n\n"
+               b"> <IC50 nM>\n0.0300\n\n$$$$\nInvalid record\n$$$$\n")
+    issues = []
+    records = DataParser.parse_sdf(valid + damaged, issues=issues)
+    assert [(item["source_id"], item["smiles"], item["record_numbers"]) for item in records] == [
+        ("A1", "CCO", (1,)), ("A2", "CCN", (2,)),
+    ]
+    assert [item["properties"]["IC50 nM"] for item in records] == ["0.0520", "0.0300"]
+    assert records[1]["recovered_from_smiles"]
+    assert [issue.record_number for issue in issues] == [3]
+
+
+def test_docx_preserves_content_controls_nested_tables_and_cell_boundaries():
+    document = Document()
+    paragraph = document.add_paragraph("Text inside a content control.")
+    control = OxmlElement("w:sdt")
+    content = OxmlElement("w:sdtContent")
+    paragraph._p.addprevious(control)
+    control.append(content)
+    content.append(paragraph._p)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "Compound ID"
+    table.cell(0, 1).text = "Target IC50\nnM"
+    table.cell(1, 0).text = "A1"
+    table.cell(1, 1).add_table(rows=1, cols=1).cell(0, 0).text = "0.05"
+    output = BytesIO()
+    document.save(output)
+    expected = "Text inside a content control.\n\nCompound ID\tTarget IC50 nM\nA1\t0.05"
+    assert DataParser.parse_note(output.getvalue(), "note.docx") == expected
+    assert DataParser.parse_synthesis(output.getvalue(), "note.docx") == (expected, ())
+
+
 def test_parse_csv_sniffs_delimiter_strips_id_and_drops_empty_cells():
     assert DataParser.parse_tabular(CSV_DATA, "activity.csv") == CSV_RECORDS
 
@@ -109,6 +145,13 @@ def test_parse_excel_finds_header_below_preamble_and_keeps_numeric_strings():
     expected = [{"IC50 nM": "0.052", "Note": "ok", "source_id": "C-1"}, *CSV_RECORDS[1:]]
 
     assert records == expected
+
+
+def test_excel_finds_sample_header_after_twenty_rows_and_after_measurement_column():
+    rows = [["notes", ""] for _ in range(23)] + [["IC50 nM", "Образец"], ["0.0300", "A-1"]]
+    assert DataParser.parse_tabular(_make_excel(rows), "activity.xlsx") == [
+        {"source_id": "A-1", "IC50 nM": "0.0300"},
+    ]
 
 
 def test_unify_compounds_matches_case_insensitively_and_keeps_all_rows():

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, BinaryIO
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.image.image import Image
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Emu, Pt, RGBColor
@@ -12,8 +13,10 @@ from rdkit import Chem
 from rdkit.Chem import rdDepictor
 from rdkit.Chem.Draw import rdMolDraw2D
 
+from document_language import CYRILLIC, require_english_export
 from patent_claims import grouped_assignments, parse_claims_text
 from patent_notation import add_latex, add_notation, notation_blocks
+from patent_schemes import SCHEME_MARKER, scheme_positions
 
 if TYPE_CHECKING:
     from patent_data import PatentData
@@ -35,7 +38,9 @@ def export_patent_docx(
     title: str = "DRAFT INTERNATIONAL PATENT APPLICATION",
     markush: dict | None = None,
     patent_data: "PatentData | None" = None,
+    english_only: bool = True,
 ) -> None:
+    draft_sections = {heading: text.replace("\r\n", "\n") for heading, text in draft_sections.items()}
     if patent_data is not None:
         if activity_table is None:
             activity_table = patent_data.activity_table
@@ -43,6 +48,16 @@ def export_patent_docx(
             compounds = list(patent_data.in_scope())
         if markush is None:
             markush = patent_data.markush_evidence
+    if english_only:
+        source_ids = (compound["original_id"] if isinstance(compound, dict) else compound.source_id
+                      for compound in compounds or ())
+        require_english_export(draft_sections, activity_table or ([], []), title, source_ids)
+    schemes = {scheme.marker: scheme for scheme in getattr(patent_data, "synthesis_schemes", ())}
+    markers = [marker for _, marker in scheme_positions(draft_sections.get("EXAMPLES", ""))]
+    if len(set(markers)) != len(markers) or any(marker not in schemes for marker in markers):
+        raise ValueError("В разделе EXAMPLES есть повторная или неизвестная ссылка на схему синтеза.")
+    if any(SCHEME_MARKER.search(text) for heading, text in draft_sections.items() if heading != "EXAMPLES"):
+        raise ValueError("Схемы синтеза должны находиться в разделе EXAMPLES.")
     grouped = (markush or {}).get("formulas", ())
     images = getattr(patent_data.markush, "formula_images", ()) if patent_data else ()
     if len(grouped) != len(images):
@@ -92,7 +107,10 @@ def export_patent_docx(
             if equation:
                 _add_display_equation(document, text)
                 continue
-            if heading == "DETAILED DESCRIPTION" and text in formula_images:
+            if heading == "EXAMPLES" and text in schemes:
+                scheme = schemes[text]
+                _insert_picture(document, scheme.visible_image(), scheme.caption, max_width=Cm(15.8))
+            elif heading == "DETAILED DESCRIPTION" and text in formula_images:
                 document.add_heading(text, level=2)
                 _insert_picture(document, formula_images[text], text + ". Scaffold and attachment positions.")
             elif heading in {"DETAILED DESCRIPTION", "EXAMPLES"} and text == "Biological Activity":
@@ -112,6 +130,8 @@ def export_patent_docx(
                 _add_results(document, activity_table, patent_data.activity_legend if patent_data else ())
             if compounds:
                 _add_structures(document, compounds)
+    if english_only and any(CYRILLIC.search(text) for text in document.element.body.xpath(".//w:t/text()")):
+        raise ValueError("В добавленном при экспорте тексте осталась кириллица. Проверьте таблицы и подписи.")
     document.save(target)
 
 
@@ -355,7 +375,9 @@ def _molecule_png(molecule) -> bytes:
     return drawer.GetDrawingText()
 
 
-def _insert_picture(document, image_bytes, caption):
+def _insert_picture(document, image_bytes, caption, *, max_width=Cm(12)):
     picture = document.add_paragraph(style="Patent Figure")
-    picture.add_run().add_picture(BytesIO(image_bytes), width=Cm(12))
+    image = Image.from_blob(image_bytes)
+    width = min(max_width, Cm(18) * image.px_width // image.px_height)
+    picture.add_run().add_picture(BytesIO(image_bytes), width=width)
     document.add_paragraph(caption, style="Patent Caption")

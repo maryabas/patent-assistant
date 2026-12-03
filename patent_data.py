@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import re
 import unicodedata
 from typing import Literal
+from patent_schemes import SynthesisScheme
 
 
 ActivityTable = tuple[list[str], list[list[str]]]
@@ -76,6 +77,42 @@ class AssaySpec:
 
 
 @dataclass(frozen=True)
+class SourceRef:
+    file: str
+    original_id: str = ""
+    sheet: str | None = None
+    row: int | None = None
+    cell: str | None = None
+    records: tuple[int, ...] = ()
+    paragraph: int | None = None
+    table: int | None = None
+    section: str = ""
+    file_id: str = ""
+
+    def label(self) -> str:
+        location = [self.file]
+        if self.sheet:
+            location.append(self.sheet)
+        if self.cell or self.row:
+            location.append(self.cell or f"строка {self.row}")
+        if self.records:
+            location.append("запись " + ", ".join(map(str, self.records)))
+        if self.paragraph:
+            location.append(f"абзац {self.paragraph}")
+        if self.table:
+            location.append(f"таблица {self.table}")
+        return " · ".join(location)
+
+
+@dataclass(frozen=True)
+class SourceNote:
+    kind: str
+    source: SourceRef
+    text: str
+    study: str = ""
+
+
+@dataclass(frozen=True)
 class Measurement:
     assay_label: str
     target: str
@@ -85,6 +122,12 @@ class Measurement:
     category: str | None
     source_column: str
     compound_id: str
+    source: SourceRef | None = None
+    qualifier: str = ""
+    quantitative: bool = False
+    status: str = "matched"
+    number_format: str = ""
+    context: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,6 +140,18 @@ class CompoundData:
     measurements: tuple[Measurement, ...]
     in_markush_scope: bool
     ambiguous_source_id: bool
+    internal_id: str = ""
+    structure_source: SourceRef | None = None
+    source_notes: tuple[SourceNote, ...] = ()
+
+
+@dataclass(frozen=True)
+class ControlSample:
+    source_id: str
+    study: str
+    measurements: tuple[Measurement, ...] = ()
+    sources: tuple[SourceRef, ...] = ()
+    structures: tuple[tuple[str, SourceRef], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -180,6 +235,11 @@ class PatentData:
     validation: ValidationReport = field(default_factory=ValidationReport)
     activity_legend: tuple[str, ...] = ()
     background_sources: str = ""
+    source_notes: tuple[SourceNote, ...] = ()
+    control_samples: tuple[ControlSample, ...] = ()
+    unresolved_measurements: tuple[Measurement, ...] = ()
+    input_files: tuple[tuple[str, SourceRef], ...] = ()
+    synthesis_schemes: tuple[SynthesisScheme, ...] = ()
 
     def compound(self, patent_id: str) -> CompoundData | None:
         return next((item for item in self.compounds if item.patent_id == patent_id), None)
@@ -322,7 +382,8 @@ def _append_note_chunks(
         chunks.append(NoteChunk(kind, source_id, part, linked, index, len(parts)))
 
 
-def _build_note_chunks(synthesis: str, biology: str, known_ids: set[str]) -> tuple[tuple[NoteChunk, ...], tuple[NoteChunk, ...]]:
+def _build_note_chunks(synthesis: str, biology: str, known_ids: set[str], *,
+                       has_activity_table: bool) -> tuple[tuple[NoteChunk, ...], tuple[NoteChunk, ...]]:
     from parser import normalize_source_id
     from source_review import without_result_tables
 
@@ -361,7 +422,8 @@ def _build_note_chunks(synthesis: str, biology: str, known_ids: set[str]) -> tup
         for key, text in records.items():
             if text.strip():
                 _append_note_chunks(synthesis_chunks, "synthesis", key, text, key in known_ids)
-    biology = without_result_tables(biology)
+    if has_activity_table:
+        biology = without_result_tables(biology)
     if biology:
         headings = list(BIOLOGY_HEADING.finditer(biology))
         cuts = sorted({0, len(biology), *(heading.start() for heading in headings)})
@@ -465,6 +527,7 @@ def build_patent_data(
     activity_legend: tuple[str, ...] = (),
     background_sources: str = "",
     excluded_synthesis: set[str] | None = None,
+    synthesis_schemes: tuple[SynthesisScheme, ...] = (),
 ) -> PatentData:
     from parser import normalize_source_id
 
@@ -502,6 +565,7 @@ def build_patent_data(
     export_rows = [row for row in rows if row and str(row[0]) in covered]
     synthesis_notes, biology_notes = _build_note_chunks(
         synthesis, biology, {normalize_source_id(compound.source_id) for compound in compound_data},
+        has_activity_table=bool(rows),
     )
 
     if excluded_synthesis:
@@ -526,6 +590,7 @@ def build_patent_data(
         scope_variant=scope_variant,
         records_count=len(rows) if records_count is None else records_count,
         activity_legend=activity_legend, background_sources=background_sources,
+        synthesis_schemes=synthesis_schemes,
     )
 
 

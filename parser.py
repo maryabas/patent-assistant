@@ -3,16 +3,20 @@ import csv
 import io
 import re
 import unicodedata
+from dataclasses import dataclass
 from zipfile import BadZipFile
 
 import pandas as pd
 from docx import Document
+from docx.image.image import Image
+from docx.image.exceptions import InvalidImageStreamError, UnexpectedEndOfFileError, UnrecognizedImageError
 from docx.opc.exceptions import PackageNotFoundError
 from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from rdkit import Chem, rdBase
 from rdkit.Chem import Descriptors
+from patent_schemes import SynthesisScheme
 
 
 EXPLICIT_ID_HEADERS = (
@@ -33,9 +37,14 @@ EXPLICIT_ID_HEADERS = (
     "код образца",
     "sample id",
 )
+SDF_ID_HEADERS = EXPLICIT_ID_HEADERS + ("idnumber", "id number", "id")
+SDF_DELIMITER = re.compile(r"(?m)^[ \t]*\$\$\$\$[ \t]*(?:\r?\n)?")
+SDF_FIELD = re.compile(r">[ \t]*<([^>\r\n]+)>[ \t]*\r?\n([^\r\n]*(?:\r?\n(?![ \t]*\r?$|[ \t]*>)[^\r\n]+)*)", re.M)
 COMPOUND_ID_HEADERS = EXPLICIT_ID_HEADERS + (
     "cmpd",
     "id",
+    "sample",
+    "образец",
     "code",
     "код",
     "номер",
@@ -65,32 +74,47 @@ def normalize_source_id(value: str) -> str:
     return text
 
 
-def _recover_text_structures(text: str):
-    """Read only explicitly paired ID/SMILES fields in an unparseable SDF."""
-    field_pattern = re.compile(r">[ \t]*<([^>\r\n]+)>[ \t]*\r?\n([^\r\n]+)")
-    smiles_by_id = {}
-    # A damaged export can put the first field of the next record on the delimiter line.
-    records = re.split(r"(?m)^[ \t]*\$\$\$\$[ \t]*", text)
-    for record in records:
-        source_id = None
-        for field in field_pattern.finditer(record):
-            name, value = field[1].casefold(), field[2].strip()
-            if name == "id":
-                source_id = value
-            elif name == "smiles" and source_id:
-                molecule = Chem.MolFromSmiles(value)
-                if molecule is None:
-                    raise ValueError(f"SDF: некорректный SMILES для {source_id}.")
-                smiles = Chem.MolToSmiles(molecule)
-                if source_id in smiles_by_id and smiles_by_id[source_id] != smiles:
-                    raise ValueError(f"SDF: противоречивые SMILES для {source_id}.")
-                smiles_by_id[source_id] = smiles
-                source_id = None
-    for source_id, smiles in smiles_by_id.items():
-        yield _structure_record(Chem.MolFromSmiles(smiles), source_id, {}, recovered=True)
+@dataclass(frozen=True)
+class SdfReadIssue:
+    record_number: int
+    message: str
 
 
-def _structure_record(molecule, source_id, properties, *, recovered=False):
+def _header_row(preview, labels):
+    for index, row in enumerate(preview.itertuples(index=False, name=None)):
+        headings = [normalize_label(str(cell)) for cell in row if str(cell).strip()]
+        if len(headings) > 1 and labels.intersection(headings):
+            return index
+    return None
+
+
+def _recover_text_structures(record, record_number, issues):
+    """Keep only attributes inside an explicit ID/SMILES group in this record."""
+    groups = []
+    id_headers = set(SDF_ID_HEADERS) | {"id"}
+    for field in SDF_FIELD.finditer(record):
+        name, value = field[1].strip(), field[2].strip()
+        if normalize_label(name) in id_headers:
+            groups.append((value, {name: {value}}))
+        elif groups:
+            groups[-1][1].setdefault(name, set()).add(value)
+    if not groups:
+        issues.append(SdfReadIssue(record_number, "Запись не содержит читаемой структуры или пары ID и SMILES."))
+        return
+    for identity, attributes in groups:
+        candidates = set().union(*(values for name, values in attributes.items()
+                                   if normalize_label(name) in {"smiles", "canonical smiles"}))
+        if not identity or len(candidates) != 1:
+            issues.append(SdfReadIssue(record_number, f"Нет однозначной пары ID и SMILES ({identity or 'без ID'})."))
+            continue
+        molecule = Chem.MolFromSmiles(next(iter(candidates)))
+        if molecule is None or not molecule.GetNumAtoms():
+            issues.append(SdfReadIssue(record_number, f"Некорректный SMILES для {identity}."))
+            continue
+        yield molecule, identity, attributes
+
+
+def _structure_record(molecule, source_id, properties, *, record_numbers, recovered=False, generated_id=False):
     return {
         "source_id": source_id,
         "smiles": Chem.MolToSmiles(molecule),
@@ -98,33 +122,64 @@ def _structure_record(molecule, source_id, properties, *, recovered=False):
         "mw": round(Descriptors.MolWt(molecule), 2),
         "properties": properties,
         "recovered_from_smiles": recovered,
+        "record_numbers": record_numbers,
+        "generated_source_id": generated_id,
     }
+
+
+@dataclass(frozen=True)
+class NoteBlock:
+    text: str
+    heading: bool = False
+    paragraph: int | None = None
+    table: int | None = None
 
 
 class DataParser:
     @staticmethod
-    def parse_sdf(file_bytes: bytes) -> list[dict]:
+    def parse_sdf(file_bytes: bytes, *, issues: list[SdfReadIssue] | None = None) -> list[dict]:
+        findings = issues if issues is not None else []
         compounds = []
         text = DataParser.parse_text(file_bytes)
+        recovered = {}
         with rdBase.BlockLogs():
-            molecules = list(Chem.ForwardSDMolSupplier(io.BytesIO(text.encode("utf-8"))))
-        for index, molecule in enumerate(molecules, start=1):
-            if molecule is None:
-                continue
-            property_names = {normalize_label(name): name for name in molecule.GetPropNames()}
-            source_id = ""
-            for alias in EXPLICIT_ID_HEADERS:
-                property_name = property_names.get(normalize_label(alias))
-                if property_name:
-                    source_id = molecule.GetProp(property_name).strip()
-                    if source_id:
+            for index, record in enumerate(SDF_DELIMITER.split(text), start=1):
+                if not record.strip():
+                    continue
+                block = (record.rstrip("\r\n") + "\n\n$$$$\n").encode("utf-8")
+                molecule = next(Chem.ForwardSDMolSupplier(io.BytesIO(block)), None)
+                if molecule is None or not molecule.GetNumAtoms():
+                    for molecule, identity, attributes in _recover_text_structures(record, index, findings):
+                        key = (identity, Chem.MolToSmiles(molecule))
+                        if key not in recovered:
+                            compound = _structure_record(molecule, identity, {}, record_numbers=(), recovered=True)
+                            recovered[key] = (compound, set(), {})
+                            compounds.append(compound)
+                        _, records, properties = recovered[key]
+                        records.add(index)
+                        for name, values in attributes.items():
+                            properties.setdefault(name, set()).update(values)
+                    continue
+                property_names = {normalize_label(name): name for name in molecule.GetPropNames()}
+                source_id = ""
+                for alias in SDF_ID_HEADERS:
+                    property_name = property_names.get(normalize_label(alias))
+                    if property_name and (source_id := molecule.GetProp(property_name).strip()):
                         break
-            name = molecule.GetProp("_Name").strip() if molecule.HasProp("_Name") else ""
-            compounds.append(_structure_record(
-                molecule, source_id or name or f"Mol_{index}", molecule.GetPropsAsDict(),
-            ))
-        if not compounds:
-            return list(_recover_text_structures(text))
+                name = molecule.GetProp("_Name").strip() if molecule.HasProp("_Name") else ""
+                compounds.append(_structure_record(
+                    molecule, source_id or name or f"Mol_{index}", molecule.GetPropsAsDict(autoConvertStrings=False),
+                    record_numbers=(index,), generated_id=not (source_id or name),
+                ))
+        for compound, records, properties in recovered.values():
+            compound["record_numbers"] = tuple(sorted(records))
+            for name, values in properties.items():
+                if len(values) == 1:
+                    compound["properties"][name] = next(iter(values))
+                else:
+                    variants = "; ".join(sorted(values))
+                    findings.append(SdfReadIssue(min(records),
+                                                 f"{compound['source_id']}: поле {name} имеет разные значения: {variants}."))
         return compounds
 
     @staticmethod
@@ -163,25 +218,22 @@ class DataParser:
         else:
             with pd.ExcelFile(io.BytesIO(file_bytes)) as excel:
                 preview = pd.read_excel(excel, header=None, nrows=20, dtype=str, keep_default_na=False)
-                explicit_headers = {normalize_label(name) for name in EXPLICIT_ID_HEADERS}
-                header_row = next(
-                    (index for index, row in enumerate(preview.itertuples(index=False, name=None))
-                     if any(normalize_label(str(cell)) in explicit_headers for cell in row)),
-                    0,
-                )
-                df = pd.read_excel(excel, header=header_row, dtype=str, keep_default_na=False)
+                labels = set(COMPOUND_ID_HEADERS)
+                header_row = _header_row(preview, labels)
+                if header_row is None and len(preview) == 20:
+                    full = pd.read_excel(excel, header=None, dtype=str, keep_default_na=False)
+                    offset = _header_row(full.iloc[20:], labels)
+                    header_row = 20 + offset if offset is not None else None
+                df = pd.read_excel(excel, header=header_row or 0, dtype=str, keep_default_na=False)
 
         if not len(df.columns):
             return []
         df.columns = [str(column).strip() for column in df.columns]
-        normalized = {
-            normalize_label(column): column for column in df.columns
-        }
-        id_column = next(
-            (normalized[key] for alias in COMPOUND_ID_HEADERS
-             if (key := normalize_label(alias)) in normalized),
-            df.columns[0],
-        )
+        normalized = [normalize_label(column) for column in df.columns]
+        label = next((alias for alias in COMPOUND_ID_HEADERS if alias in normalized), normalized[0])
+        if normalized.count(label) > 1:
+            raise ValueError("У таблицы несколько одинаковых заголовков идентификатора образца.")
+        id_column = df.columns[normalized.index(label)]
 
         activity = []
         for row in df.to_dict("records"):
@@ -197,24 +249,54 @@ class DataParser:
     def parse_note(file_bytes: bytes, filename: str) -> str:
         if not filename.lower().endswith(".docx"):
             return DataParser.parse_text(file_bytes)
+        return "\n\n".join(part.text for part in DataParser.note_blocks(file_bytes, filename))
 
+    @staticmethod
+    def note_blocks(file_bytes: bytes, filename: str, *,
+                    schemes: list[SynthesisScheme] | None = None) -> list[NoteBlock]:
+        if not filename.lower().endswith(".docx"):
+            return [NoteBlock(line.strip(), paragraph=index)
+                    for index, line in enumerate(DataParser.parse_text(file_bytes).splitlines(), start=1)
+                    if line.strip()]
+
+        document = DataParser._open_docx(file_bytes, filename)
+
+        parts = []
+        paragraph_number = table_number = 0
+        for element in _body_blocks(document.element.body):
+            if element.tag == qn("w:p"):
+                paragraph_number += 1
+                paragraph = Paragraph(element, document)
+                heading = paragraph.style.name.startswith(("Title", "Heading"))
+                fragments = ([paragraph.text.strip()] if schemes is None else
+                             _synthesis_paragraph(paragraph, schemes, filename, paragraph_number=paragraph_number))
+                parts.extend(NoteBlock(text, heading, paragraph_number) for text in fragments if text.strip())
+            elif element.tag == qn("w:tbl"):
+                table_number += 1
+                if schemes is not None and element.xpath(".//a:blip | .//w:pict | .//w:object"):
+                    for paragraph in element.xpath(".//w:p"):
+                        fragments = _synthesis_paragraph(Paragraph(paragraph, document), schemes, filename,
+                                                         table_number=table_number)
+                        parts.extend(NoteBlock(text, table=table_number) for text in fragments if text.strip())
+                elif (text := _table_text(Table(element, document))).strip():
+                    parts.append(NoteBlock(text, table=table_number))
+        return parts
+
+    @staticmethod
+    def _open_docx(file_bytes, filename):
         try:
-            document = Document(io.BytesIO(file_bytes))
+            return Document(io.BytesIO(file_bytes))
         except (BadZipFile, PackageNotFoundError, KeyError, ValueError) as error:
             raise ValueError(f"Не удалось прочитать записку {filename}. Проверьте формат DOCX.") from error
 
-        parts = []
-        for element in document.element.body:
-            if element.tag == qn("w:p"):
-                paragraph = Paragraph(element, document).text.strip()
-                if paragraph:
-                    parts.append(paragraph)
-            elif element.tag == qn("w:tbl"):
-                table = Table(element, document)
-                rows = ["\t".join(cell.text.strip() for cell in row.cells) for row in table.rows]
-                if rows:
-                    parts.append("\n".join(rows))
-        return "\n\n".join(parts)
+    @staticmethod
+    def parse_synthesis(file_bytes: bytes, filename: str) -> tuple[str, tuple[SynthesisScheme, ...]]:
+        """Preserve text and diagram placements in the document body in source order."""
+        if not filename.lower().endswith(".docx"):
+            return DataParser.parse_text(file_bytes), ()
+        schemes: list[SynthesisScheme] = []
+        parts = DataParser.note_blocks(file_bytes, filename, schemes=schemes)
+        return "\n\n".join(part.text for part in parts), tuple(schemes)
 
     @staticmethod
     def parse_text(file_bytes: bytes) -> str:
@@ -224,3 +306,71 @@ class DataParser:
             return file_bytes.decode("utf-8-sig")
         except UnicodeDecodeError:
             return file_bytes.decode("cp1251")
+
+
+def _synthesis_paragraph(paragraph, schemes, filename, *, paragraph_number=None, table_number=None):
+    p = paragraph._p
+    if not p.xpath(".//a:blip | .//w:pict | .//w:object"):
+        yield paragraph.text.strip()
+        return
+    place = f"абзац {paragraph_number}" if paragraph_number else f"таблица {table_number}"
+    if p.xpath(".//w:pict | .//w:object"):
+        raise ValueError(f"{filename}, {place}: сохраните объект схемы как встроенный PNG или JPEG.")
+    text = []
+    for node in p.iter():
+        if node.tag == qn("w:t"):
+            text.append(node.text or "")
+        elif node.tag in {qn("w:br"), qn("w:cr"), qn("w:tab")}:
+            text.append("\t" if node.tag == qn("w:tab") else "\n")
+        elif node.tag == qn("a:blip"):
+            yield "".join(text).strip()
+            text.clear()
+            relationship = node.get(qn("r:embed"))
+            part = paragraph.part.related_parts.get(relationship)
+            if part is None:
+                raise ValueError(f"{filename}, {place}: схема должна быть встроена в DOCX.")
+            try:
+                image = Image.from_blob(part.blob)
+                if image.content_type not in {"image/png", "image/jpeg"}:
+                    raise ValueError("unsupported image type")
+            except (InvalidImageStreamError, UnexpectedEndOfFileError, UnrecognizedImageError, ValueError) as error:
+                raise ValueError(f"{filename}, {place}: сохраните схему как PNG или JPEG.") from error
+            rectangle = node.getparent().find(qn("a:srcRect"))
+            crop = (0, 0, 0, 0)
+            if rectangle is not None:
+                try:
+                    crop = tuple(_crop_percentage(rectangle.get(side, "0")) for side in "ltrb")
+                except ValueError as error:
+                    raise ValueError(f"{filename}, {place}: некорректная обрезка схемы.") from error
+            scheme = SynthesisScheme(len(schemes) + 1, part.blob, filename, paragraph_number, table_number, crop)
+            schemes.append(scheme)
+            yield scheme.marker
+    yield "".join(text).strip()
+
+
+def _body_blocks(container):
+    """Include paragraphs and tables inside Word content controls."""
+    for element in container:
+        if element.tag in {qn("w:p"), qn("w:tbl")}:
+            yield element
+        elif element.tag == qn("w:sdt"):
+            content = element.find(qn("w:sdtContent"))
+            if content is not None:
+                yield from _body_blocks(content)
+
+
+def _table_text(table):
+    def cell_text(cell):
+        pieces = []
+        for element in _body_blocks(cell._tc):
+            if element.tag == qn("w:p"):
+                pieces.append(Paragraph(element, cell).text)
+            else:
+                pieces.append(_table_text(Table(element, cell)))
+        return " ".join(" ".join(pieces).split())
+
+    return "\n".join("\t".join(cell_text(cell) for cell in row.cells) for row in table.rows)
+
+
+def _crop_percentage(value: str) -> int:
+    return round(float(value[:-1]) * 1000) if value.endswith("%") else int(value)

@@ -17,7 +17,9 @@ from patent_activity import with_activity_categories
 from patent_docx import display_activity_rows, draw_scaffold
 from patent_draft import SECTION_ORDER, start_draft
 from patent_generator import PatentWorkflow
+from patent_intake import review_materials
 from patent_pdf import docx_to_pdf
+from patent_schemes import SCHEME_MARKER, require_scheme_positions
 from patent_markush import analyse_markush
 from patent_validation import build_validation
 from source_review import check_activity_sources, remove_redundant_units
@@ -32,11 +34,11 @@ logger = logging.getLogger("ai_assistant.app")
 
 
 def build_downloads(draft, activity_table, compounds, *, title="DRAFT INTERNATIONAL PATENT APPLICATION",
-                    markush=None, patent_data=None):
+                    markush=None, patent_data=None, english_only=True):
     buffer = BytesIO()
     PatentWorkflow.export_to_docx(
         draft, buffer, activity_table=activity_table, compounds=compounds,
-        title=title, markush=markush, patent_data=patent_data,
+        title=title, markush=markush, patent_data=patent_data, english_only=english_only,
     )
     word = buffer.getvalue()
     try:
@@ -93,6 +95,109 @@ def show_activity_table(table):
     st.dataframe(frame, hide_index=True, column_config=labels)
 
 
+def show_source_review(data):
+    stats = data.validation.stats
+    labels = {"structure": "SDF", "results": "Таблицы", "synthesis": "Синтез",
+              "biology": "Биология", "method": "Методики", "requirements": "Записка руководителя"}
+    st.subheader("Сопоставление источников")
+    st.caption("Файлы · " + " · ".join(f"{label} {stats.get(key, 0)}" for key, label in labels.items()))
+    st.caption(f"Структуры · {stats['structures']}   |   Соединения с синтезом · {stats['with_synthesis']}")
+    if data.synthesis_schemes:
+        st.caption(f"Вставок схем в исходных записках · {len(data.synthesis_schemes)}")
+    st.caption(f"Строки результатов с установленной связью · {stats['matched_rows']}   |   "
+               f"Строки без подтверждённой связи · {stats['unresolved_rows']}")
+
+    observations = []
+    summary = {}
+    research = set()
+
+    def add_result(result, compound="", structure=None):
+        source = result.source
+        summary.setdefault(result.target, []).append(result)
+        research.add(result.target)
+        observations.append({
+            "Compound": compound, "Source ID": source.original_id, "Исследование": result.target,
+            "Показатель": result.parameter, "Значение": result.value, "Единицы": result.unit,
+            "Знак": result.qualifier, "Состояние": status_labels[result.status],
+            "Источник": source.label(), "Раздел / заголовок": source.section,
+            "Структура из": structure.label() if structure else "",
+            "Формат ячейки": result.number_format,
+        })
+
+    status_labels = {"matched": "Сопоставлено", "missing": "Нет значения", "control": "Контроль",
+                     "conflict": "Конфликт", "unmatched": "Без структуры", "ambiguous": "Неоднозначно",
+                     "identity_conflict": "Расхождение ID и структуры", "unlinked": "Без связи",
+                     "uncached_formula": "Формула без результата", "excel_error": "Ошибка Excel"}
+    for compound in data.compounds:
+        for result in compound.measurements:
+            add_result(result, compound.patent_id, compound.structure_source)
+        research.update(note.study for note in compound.source_notes if note.kind == "analytical" and note.study)
+    for result in data.unresolved_measurements:
+        add_result(result)
+    for sample in data.control_samples:
+        research.add(sample.study)
+        for result in sample.measurements:
+            add_result(result)
+    research.update(note.study for note in data.source_notes if note.kind == "method" and note.study)
+
+    if research:
+        st.dataframe(pd.DataFrame([
+            {"Исследование": study,
+             "Числовых": sum(m.quantitative for m in summary.get(study, ())),
+             "Текстовых": sum(bool(m.value) and not m.quantitative
+                              and m.status not in {"missing", "excel_error", "uncached_formula"}
+                              for m in summary.get(study, ())),
+             "Сопоставлено": sum(m.status == "matched" for m in summary.get(study, ())),
+             "Пропуски в источнике": sum(m.status in {"missing", "uncached_formula", "excel_error"}
+                                        for m in summary.get(study, ())),
+             "Неоднозначно": sum(m.status in {"ambiguous", "identity_conflict"} for m in summary.get(study, ())),
+             "Без структуры": sum(m.status == "unmatched" for m in summary.get(study, ())),
+             "Конфликты": sum(m.status == "conflict" for m in summary.get(study, ()))}
+            for study in sorted(research, key=str.casefold)
+        ]), hide_index=True)
+
+    matrix = []
+    for compound in data.compounds:
+        kinds = {note.kind for note in compound.source_notes}
+        synthesis = ("Есть, в т.ч. по аналогии" if "analogy" in kinds else
+                     "Есть" if "synthesis" in kinds else
+                     "Есть схемы" if "synthesis_scheme" in kinds else
+                     "Записи не найдены" if "missing_synthesis" in kinds else "—")
+        flags = {"Compound": compound.patent_id, "Source ID": compound.source_id,
+                 "Structure": compound.structure_source.label(), "Synthesis": synthesis}
+        for study in sorted(research, key=str.casefold):
+            items = [m for m in compound.measurements if m.target == study]
+            count = sum(m.status == "matched" for m in items)
+            has_note = any(n.kind == "analytical" and n.study == study for n in compound.source_notes)
+            flags[study] = ("Конфликт" if any(m.status == "conflict" for m in items) else
+                            str(count) if count else "Запись" if has_note else "—")
+        matrix.append(flags)
+    if matrix:
+        st.dataframe(pd.DataFrame(matrix), hide_index=True)
+    if data.validation.issues:
+        with st.expander(f"Замечания к источникам · {len(data.validation.issues)}", expanded=True):
+            for issue in data.validation.issues:
+                context = f" ({issue.source_ref})" if issue.source_ref else ""
+                st.text(issue.message + context)
+    if observations:
+        with st.expander("Результаты и их источники"):
+            st.dataframe(pd.DataFrame(observations), hide_index=True)
+    if data.control_samples:
+        with st.expander(f"Контрольные и референсные образцы · {len(data.control_samples)}"):
+            st.dataframe(pd.DataFrame([
+                {"Source ID": s.source_id, "Исследование": s.study, "Измерения": len(s.measurements),
+                 "SDF": "; ".join(source.label() for _, source in s.structures),
+                 "Источники": "; ".join(ref.label() for ref in s.sources)} for s in data.control_samples
+            ]), hide_index=True)
+    if data.source_notes:
+        with st.expander("Методики, записи синтеза и записка руководителя"):
+            st.dataframe(pd.DataFrame([
+                {"Тип": n.kind, "Source ID": n.source.original_id, "Исследование": n.study,
+                 "Источник": n.source.label(), "Раздел": n.source.section, "Запись": n.text}
+                for n in data.source_notes
+            ]), hide_index=True)
+
+
 st.set_page_config(page_title="ChemRar Patent AI Assistant", layout="wide")
 project_dir = Path(__file__).resolve().parent
 stylesheet = project_dir / "patent_ui.css"
@@ -123,9 +228,12 @@ if demo_cases:
         ):
             case_uploads = original_files
 
+method_files, requirement_files = [], []
+review_only = False
 with st.container(border=True):
     if case_uploads is not None:
         sdf_file, tabular_file, synth_file, bio_file = case_uploads
+        sdf_files, result_files, synthesis_files, biology_files = ([file] for file in case_uploads)
         labels = ("Структуры", "Результаты", "Синтез", "Биология")
         for column, label, file in zip(st.columns(4), labels, case_uploads):
             column.markdown(f"**{label}**")
@@ -133,17 +241,62 @@ with st.container(border=True):
     else:
         col1, col2 = st.columns(2, gap="large")
         with col1:
-            sdf_file = st.file_uploader("Химические структуры", type=["sdf"], help="Обязательное поле. Загрузите файл SDF.")
-            tabular_file = st.file_uploader(
+            sdf_files = st.file_uploader("Химические структуры", type=["sdf"], accept_multiple_files=True,
+                                         help="Обязательное поле. Можно добавить несколько SDF.")
+            result_files = st.file_uploader(
                 "Экспериментальные результаты", type=["csv", "xlsx", "xls"],
-                help="Таблица Excel или CSV. Если её нет, агент ищет результаты в SDF.",
+                accept_multiple_files=True, help="Excel или CSV. Если таблиц нет, проверяются свойства SDF.",
             )
 
         with col2:
-            synth_file = st.file_uploader("Записка синтетика", type=["docx", "txt"])
-            bio_file = st.file_uploader("Записка биолога", type=["docx", "txt"])
+            synthesis_files = st.file_uploader("Записки синтетиков", type=["docx", "txt"], accept_multiple_files=True)
+            biology_files = st.file_uploader("Записка биолога", type=["docx", "txt"], accept_multiple_files=True)
+        with st.expander("Отдельные методики и записка руководителя"):
+            method_files = st.file_uploader("Методики исследований", type=["docx", "txt"],
+                                            accept_multiple_files=True)
+            requirement = st.file_uploader("Записка руководителя проекта", type=["docx", "txt"])
+            requirement_files = [requirement] if requirement else []
+        review_only = st.checkbox("Только локальная сверка")
+        sdf_file, tabular_file, synth_file, bio_file = (
+            files[0] if files else None for files in (sdf_files, result_files, synthesis_files, biology_files)
+        )
 
-    check_files = st.button("Проверить файлы", type="primary", disabled=sdf_file is None)
+    check_files = st.button("Проверить файлы", type="primary", disabled=not sdf_files)
+
+upload_groups = (sdf_files, result_files, synthesis_files, biology_files, method_files, requirement_files)
+use_intake = (review_only or any(len(group) > 1 for group in upload_groups)
+              or bool(method_files or requirement_files))
+input_signature = tuple(tuple(sorted((f.name, sha256(f.getvalue()).digest()) for f in files))
+                        for files in upload_groups) + (use_intake,)
+if st.session_state.get('input_signature') != input_signature:
+    st.session_state['input_signature'] = input_signature
+    for key in ('inputs', 'synthesis_schemes', 'source_review', 'extended_intake', 'source_downloads', 'markush_report', 'draft_run',
+                'run_scope', 'patent_data', 'validation', 'structure_groups', 'group_reviews'):
+        st.session_state.pop(key, None)
+
+if check_files:
+    st.session_state.pop("inputs", None)
+    st.session_state.pop("synthesis_schemes", None)
+    data = review_materials(structures=sdf_files, results=result_files, syntheses=synthesis_files,
+                            biology=biology_files, methods=method_files, requirements=requirement_files)
+    st.session_state["source_review"] = data
+    sheets = {ref.sheet for note in data.source_notes if (ref := note.source).sheet}
+    sheets.update(m.source.sheet for c in data.compounds for m in c.measurements if m.source.sheet)
+    sheets.update(m.source.sheet for m in data.unresolved_measurements if m.source.sheet)
+    studies = {m.target for c in data.compounds for m in c.measurements if m.source.sheet}
+    unresolved_input = any(issue.code in {
+        "uncached_formula", "excel_error", "unclassified_table_cell", "no_result_rows", "unreadable_source",
+        "incomplete_sdf_record", "unreadable_structure_file", "measurement_conflict", "identity_conflict",
+        "unmatched", "ambiguous", "duplicate_structure_id", "unreadable_synthesis_scheme", "ambiguous_identifier_columns",
+    } for issue in data.validation.issues)
+    st.session_state["extended_intake"] = use_intake or (case_uploads is None and
+                                                        (len(sheets) > 1 or bool(studies & {"PK", "hERG"})
+                                                         or bool(data.control_samples) or unresolved_input))
+
+if data := st.session_state.get("source_review"):
+    show_source_review(data)
+if use_intake or st.session_state.get("extended_intake"):
+    st.stop()
 
 verified_activity_file = project_dir / "reference" / "WO2001057018A1_verified_activity.csv"
 if verified_activity_file.is_file():
@@ -175,14 +328,6 @@ with st.expander("Подключение к Yandex AI Studio"):
             st.success(f"Текстовый и JSON-запросы прошли. Модель: {service.model_name}")
 
 
-uploads = (sdf_file, tabular_file, synth_file, bio_file)
-input_signature = tuple((file.name, sha256(file.getvalue()).digest()) if file else None for file in uploads)
-if st.session_state.get('input_signature') != input_signature:
-    st.session_state['input_signature'] = input_signature
-    for key in ('inputs', 'source_downloads', 'markush_report', 'draft_run', 'run_scope',
-                'patent_data', 'validation', 'structure_groups', 'group_reviews'):
-        st.session_state.pop(key, None)
-
 if check_files:
     try:
         if not sdf_file:
@@ -194,11 +339,13 @@ if check_files:
             DataParser.parse_tabular(tabular_file.getvalue(), tabular_file.name)
             if tabular_file else DataParser.activity_records(structures)
         )
-        synthesis = DataParser.parse_note(synth_file.getvalue(), synth_file.name) if synth_file else ""
+        synthesis, schemes = (DataParser.parse_synthesis(synth_file.getvalue(), synth_file.name)
+                              if synth_file else ("", ()))
         biology = DataParser.parse_note(bio_file.getvalue(), bio_file.name) if bio_file else ""
         compounds = PatentWorkflow.unify_compounds(structures, records)
         activity = normalized_activity_table(PatentWorkflow.build_activity_table(compounds))
         st.session_state['inputs'] = (compounds, len(records), synthesis, biology, activity)
+        st.session_state['synthesis_schemes'] = schemes
     except ValueError as error:
         st.error(f"Чтение и сопоставление: {error}")
     except Exception:
@@ -209,9 +356,12 @@ if 'inputs' not in st.session_state:
     st.stop()
 
 compounds, table_rows, synthesis, biology, activity = st.session_state['inputs']
+synthesis_schemes = st.session_state.get('synthesis_schemes', ())
 columns, rows = activity
 matched = sum(bool(compound["bio_activity"]) for compound in compounds)
 st.subheader("Результат проверки")
+if synthesis_schemes:
+    st.caption(f"Вставок схем в записке синтетика: {len(synthesis_schemes)}. Они включаются в полный экспорт.")
 report_cells = (
     (len(compounds), "Структур загружено"),
     (table_rows, "Строк с результатами"),
@@ -274,6 +424,7 @@ with st.expander("Пороги категорий и источники для B
 if st.button("Подготовить выгрузку исходных данных"):
     st.session_state['source_downloads'] = build_downloads(
         {"EXAMPLES": ""}, activity, compounds, title="SOURCE DATA AND STRUCTURES",
+        english_only=False,
     )
 if 'source_downloads' in st.session_state:
     show_downloads(st.session_state['source_downloads'], 'source_data_and_structures', 'исходные данные')
@@ -417,12 +568,13 @@ if 'markush_report' in st.session_state and st.session_state['markush_report'][0
                        help="Краткая версия сохраняет формулы, Claims, рисунки и таблицу. "
                             "В Examples остаются идентификаторы соединений.") == "Краткая"
     scope = report.model_data(scope_variant)
-    run_signature = (scope, tuple(settings.items()), prior_art, concise)
+    run_signature = (scope, tuple(settings.items()), prior_art, concise, synthesis)
     patent_data = build_patent_data(
         compounds, export_activity, synthesis, biology,
         markush_report=report, scope_variant=scope_variant, records_count=table_rows,
         activity_legend=activity_legend, background_sources=prior_art,
         excluded_synthesis=conflicted_forms,
+        synthesis_schemes=synthesis_schemes,
     )
     validation = build_validation(patent_data)
     st.session_state['patent_data'] = patent_data
@@ -467,10 +619,13 @@ if 'draft_run' in st.session_state:
     if run.error:
         st.error(run.error)
     st.caption(f"Сохранено этапов: {len(run.finished)} из {len(run.tasks)}. Прогресс хранится в текущей вкладке.")
-    draft = run.sections()
+    generated_draft = run.sections()
+    draft = generated_draft.copy()
     if draft:
         st.divider()
         st.subheader("Черновик" if run.complete else "Сохранённые разделы")
+        if SCHEME_MARKER.search(generated_draft.get("EXAMPLES", "")):
+            st.caption("Строки [[Synthesis scheme …]] отмечают места для исходных схем. Сохраняйте их при редактировании.")
         for tab, (section, content) in zip(st.tabs(list(draft)), draft.items()):
             with tab:
                 if run.complete:
@@ -490,6 +645,7 @@ if 'draft_run' in st.session_state:
         try:
             if validation and not validation.ok:
                 raise ValueError("Исправьте ошибки проверки данных перед скачиванием.")
+            require_scheme_positions(generated_draft.get("EXAMPLES", ""), draft.get("EXAMPLES", ""))
             title = "DRAFT INTERNATIONAL PATENT APPLICATION" if run.complete else "INCOMPLETE PATENT DRAFT"
             draft.setdefault('EXAMPLES', '')
             export_table = (

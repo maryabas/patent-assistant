@@ -93,6 +93,83 @@ def test_manager_note_does_not_block_manual_drafting(valid_note, monkeypatch):
     assert any(expander.label == "Записка руководителя" for expander in app.expander) == valid_note
 
 
+def test_incomplete_draft_without_error_can_resume_from_next_section(monkeypatch):
+    from contextlib import contextmanager
+
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    from patent_draft import DraftRun, SECTION_ORDER
+
+    calls = []
+    labels = []
+
+    class FakeService:
+        def generate_json(self, system, prompt, *, task, **kwargs):
+            calls.append(task)
+            assert task == "FRONT MATTER"
+            return {"TECHNICAL FIELD": "The disclosure relates to chemistry.",
+                    "BACKGROUND": "The supplied material documents a chemical structure."}
+
+        def complete(self, system, prompt, *, task, **kwargs):
+            calls.append(task)
+            return "The disclosed compound is characterized by its structure."
+
+    original_prepare = DraftRun._prepare
+    original_status = st.status
+    interrupted = False
+
+    @contextmanager
+    def record_status(label, **kwargs):
+        with original_status(label, **kwargs) as status:
+            class LabelOnly:
+                def update(self, *, label, **options):
+                    labels.append(label)
+                    status.update(label=label, **options)
+
+            yield LabelOnly()
+
+    def interrupt_first_example(run, service, task, text, progress):
+        nonlocal interrupted
+        if task.section == "EXAMPLES" and not interrupted:
+            interrupted = True
+            st.stop()
+        return original_prepare(run, service, task, text, progress)
+
+    monkeypatch.setattr("llm_service.YandexQwenService", FakeService)
+    monkeypatch.setattr(DraftRun, "_prepare", interrupt_first_example)
+    monkeypatch.setattr(st, "status", record_status)
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=20).run()
+    if not hasattr(app, "file_uploader"):
+        pytest.skip("This Streamlit version cannot simulate file uploads")
+    upload = sdf("series.sdf", [("A-1", "CCO")])
+    next(w for w in app.file_uploader if w.label == "Химические структуры").set_value(
+        (upload.name, upload.content, "application/octet-stream"),
+    )
+    app.run()
+    next(b for b in app.button if b.label == "Проверить файлы").click().run()
+    next(c for c in app.checkbox if c.label.startswith("Подтверждаю правила раскрытия")).check().run()
+    next(b for b in app.button if b.label == "Рассчитать варианты Маркуша").click().run()
+    next(c for c in app.checkbox if c.label.startswith("Подтверждаю каркас")).check().run()
+    app.button(key="run_patent_generation").click().run()
+    app.run()
+
+    assert not app.exception and not app.error
+    run = app.session_state["draft_run"]
+    assert not run.error
+    assert tuple(run.sections()) == ("TECHNICAL FIELD", "BACKGROUND", "DETAILED DESCRIPTION")
+    assert f"Сохранено 2 из {len(run.tasks)} этапов · EXAMPLES" in labels
+    assert app.button(key="run_patent_generation").label == "Продолжить генерацию"
+    assert any("Следующий этап — EXAMPLES" in message.value and
+               "SUMMARY, EXAMPLES, CLAIMS" in message.value for message in app.info)
+
+    app.button(key="run_patent_generation").click().run()
+    assert not app.exception
+    assert tuple(app.session_state["draft_run"].sections()) == SECTION_ORDER
+    assert app.session_state["draft_run"].complete
+    assert calls == ["FRONT MATTER", "DETAILED DESCRIPTION", "SUMMARY"]
+
+
 @pytest.mark.parametrize("size", [1, 15, 32, 50])
 def test_project_sizes_and_independent_document_limit(size):
     entries = [(f"A-{i}", "CCO") for i in range(1, size + 1)]
@@ -113,6 +190,29 @@ def test_compound_limit_rejects_excess_without_truncating():
     structure = sdf("over.sdf", [(f"A-{i}", "CCO") for i in range(51)])
     with pytest.raises(ValueError, match="51 соединений.*50"):
         review_materials(structures=[structure], compound_limit=50)
+
+
+@pytest.mark.parametrize("analytical_text, ion", [
+    ("LC–MS: m/z 445.20", None),
+    ("LC–MS: [M+H]⁺ 445.20", "[M+H]⁺"),
+    ("LC–MS: 445.20 [M+H]⁺", "[M+H]⁺"),
+    ("LC–MS: m/z 445.20 [M+H]⁺", "[M+H]⁺"),
+    ("445.20 [M+2H]2+", "[M+2H]2+"),
+    ("LC–MS: 445.20 ([M+Na]⁺)", "([M+Na]⁺)"),
+])
+def test_lcms_keeps_mass_to_charge_value_and_ion(analytical_text, ion):
+    from patent_project import resolved_review
+
+    structure = sdf("series.sdf", [("A-01", "CCO")])
+    synthesis = note("A-01.docx", "A-01", analytical_text)
+    report = review_materials(structures=[structure], syntheses=[synthesis])
+    measurement, = report.compounds[0].measurements
+    assert (measurement.target, measurement.parameter, measurement.value, measurement.unit) == (
+        "LC–MS", "m/z", "445.20", "",
+    )
+    assert dict(measurement.context).get("ion") == ion
+    edited = resolved_review(report, {}, {}, {("LC–MS", "m/z", ""): "m/z"}, {}, {})
+    assert edited.compounds[0].measurements == (measurement,)
 
 
 def test_method_document_results_and_table_results_keep_separate_sources():

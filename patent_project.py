@@ -5,7 +5,7 @@ import re
 
 from patent_data import _append_note_chunks, _build_assays, _build_note_chunks
 from patent_disclosure import (
-    canonical_unit, decimal, measurement_interval, measurement_key, result_measurements,
+    canonical_unit, decimal, is_mass_to_charge, measurement_interval, measurement_key, result_measurements,
 )
 from parser import normalize_label, normalize_source_id
 from patent_intake import METHOD_SHEETS, _conflicts
@@ -64,7 +64,7 @@ def resolved_review(data, result_links, note_links, units, selections, controls,
         for value in values:
             if value.status == "conflict":
                 value = replace(value, status="matched")
-            unit = units.get(measurement_key(value))
+            unit = None if is_mass_to_charge(value.parameter) else units.get(measurement_key(value))
             edited.append(replace(value, unit=unit) if unit is not None else value)
         return _conflicts(edited, [])
 

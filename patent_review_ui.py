@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from patent_disclosure import (
-    Disclosure, MISSING_LABELS, MODES, ResultRule, make_interval, measurement_interval,
+    Disclosure, MISSING_LABELS, MODES, ResultRule, is_mass_to_charge, make_interval, measurement_interval,
     measurement_key, project_results, result_measurements, validate_rule,
 )
 from patent_project import (
@@ -85,7 +85,9 @@ def show_review(data):
             if details:
                 st.dataframe(pd.DataFrame([
                     {"ID": m.source.original_id, "Исследование": m.target, "Показатель": m.parameter,
-                     "Значение": m.value, "Единица": m.unit, "Знак": m.qualifier, "Источник": source_label(m.source)}
+                     "Значение": m.value, "Единица": m.unit or ("Безразмерная величина" if is_mass_to_charge(m.parameter) else ""),
+                     "Ион": next((value for name, value in m.context if name == "ion"), ""),
+                     "Знак": m.qualifier, "Источник": source_label(m.source)}
                     for m in details
                 ]), hide_index=True)
             notes = [n for n in data.source_notes if n.kind != "requirements"]
@@ -142,8 +144,18 @@ def correct_sources(data):
     needs_review = bool(missing_rows or unmatched_notes or has_conflicts or duplicates)
     if needs_review:
         st.warning("Некоторые записи требуют сверки. Для каждой выберите связь, источник или исключение.")
-    measurement_keys = sorted({measurement_key(m) for c in all_samples for m in c.measurements if m.value})
-    if needs_review or measurement_keys or editable:
+    source_units = defaultdict(set)
+    has_mass_to_charge = False
+    for sample in all_samples:
+        for measurement in sample.measurements:
+            if not measurement.value:
+                continue
+            if is_mass_to_charge(measurement.parameter):
+                has_mass_to_charge = True
+            elif measurement.unit or measurement_interval(measurement) is not None:
+                source_units[measurement_key(measurement)].add(measurement.unit or "не указана")
+    measurement_keys = sorted(source_units)
+    if needs_review or measurement_keys or editable or has_mass_to_charge:
         with st.expander("Исправление сопоставлений и единиц", expanded=needs_review):
             for compound in editable:
                 corrected = st.text_input(
@@ -164,9 +176,11 @@ def correct_sources(data):
                     f"Записка синтеза · {source_label(notes[0].source)}", destinations,
                     key=_key("note", key), format_func=display,
                 )
+            if has_mass_to_charge:
+                st.caption("m/z — безразмерная величина. Значение и обозначение иона доступны в подробностях проверки.")
             if measurement_keys:
                 edit = st.selectbox("Исправить обозначение единицы", [None, *measurement_keys],
-                                    format_func=lambda k: f"{k[0]} · {k[1]} · {k[2] or 'без единицы'}" if k else "Выберите показатель",
+                                    format_func=lambda k: f"{k[0]} · {k[1]} · {k[2] or 'единица не указана'}" if k else "Выберите показатель",
                                     key=_key("edit_unit"))
                 for key in measurement_keys:
                     widget = _key("unit_correction", key)
@@ -177,6 +191,13 @@ def correct_sources(data):
                         st.session_state[memory] = correction
                     if memory in st.session_state and st.session_state[memory] != key[2]:
                         unit_edits[key] = st.session_state[memory]
+                if unit_edits:
+                    st.dataframe(pd.DataFrame([
+                        {"Исследование": key[0], "Показатель": key[1],
+                         "В источнике": ", ".join(sorted(source_units[key])),
+                         "После исправления": unit or "не указана"}
+                        for key, unit in unit_edits.items()
+                    ]), hide_index=True)
             working = resolved_review(data, links, note_links, unit_edits, {}, {}, structure_ids=structure_ids)
             selected = {c.patent_id: _conflict_choices(c.measurements, c.patent_id) for c in working.compounds}
             control_choices = {i: _conflict_choices(c.measurements, f"Контроль {i + 1}")
@@ -206,7 +227,9 @@ def _edit_rule(key, initial, control, errors, warnings):
     stamp = ("rule", control, key, initial)
     mode = st.selectbox("Представление", MODES, index=MODES.index(initial.mode),
                         format_func=MODE_NAMES.get, key=_key(*stamp, "mode"))
-    unit = st.text_input("Единица в заявке", initial.unit or key[2], key=_key(*stamp, "unit"))
+    unit = key[2] if is_mass_to_charge(key[1]) else st.text_input(
+        "Единица в заявке", initial.unit or key[2], key=_key(*stamp, "unit"),
+    )
     missing = st.selectbox("Пропуск", tuple(MISSING_LABELS), index=tuple(MISSING_LABELS).index(initial.missing),
                            format_func={"dash": "Прочерк", "text": "Not available", "blank": "Пустая ячейка"}.get,
                            key=_key(*stamp, "missing"))
@@ -284,7 +307,8 @@ def disclosure_settings(data):
         for study, group_keys in by_study.items():
             with st.expander(f"{'Контрольные образцы · ' if control else ''}{study}"):
                 for key in group_keys:
-                    st.markdown(f"**{key[1] or study} · {key[2] or 'без единицы'}**")
+                    unit_label = "безразмерная величина" if is_mass_to_charge(key[1]) else key[2] or "единица не указана"
+                    st.markdown(f"**{key[1] or study} · {unit_label}**")
                     initial = opts[control].get(key) or defaults.rule(key, control=control)
                     needs_intervals = not control and key in proposal.missing_intervals
                     if needs_intervals:

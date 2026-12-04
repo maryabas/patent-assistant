@@ -4,7 +4,11 @@ import logging
 import re
 from time import perf_counter
 
-from document_language import clean_section_text, prepare_english_document
+from document_language import (
+    FragmentTranslationError, RequestBudget, clean_section_text,
+    _contains_russian, _join_translation_parts, _literal_identifier_pattern,
+    _split_translation_parts, prepare_english_document, verify_edited_source_translation,
+)
 from llm_service import InvalidJSONResponseError, TruncatedResponseError, YandexServiceError
 from patent_claims import build_claims_text, build_structural_claims_text, parse_claims_text
 from patent_diagnostics import StageDiagnostic, StageUsage, analyze_section_overlap
@@ -20,6 +24,7 @@ from patent_data import (
 )
 from patent_validation import build_validation
 from parser import normalize_source_id
+from translation_store import TranslationStore, stable_hash
 from prompts import CLAIMS_PROMPT, FRONT_MATTER_PROMPT, SUMMARY_PROMPT, SYSTEM_PATENT_EXPERT
 from prompts.detailed_description import DETAILED_DESCRIPTION_PROMPT
 
@@ -57,16 +62,120 @@ class DraftRun:
     translated_table: tuple[list[str], list[list[str]]] | None = None
     diagnostics: list[StageDiagnostic] = field(default_factory=list)
     translated_controls: tuple[list[str], list[list[str]]] | None = None
+    paragraph_translations: dict[str, dict[str, str]] = field(default_factory=dict)
+    translation_memory: dict[str, str] = field(default_factory=dict)
+    translation_issue: tuple[str, FragmentTranslationError] | None = None
+    store: TranslationStore | None = field(default=None, repr=False, compare=False)
+    checkpoint_signature: str = ""
+    checkpoint_base: str = ""
+    max_workers: int = 1
+    translation_batch_chars: int = 2400
+    max_translation_requests: int = 80
+    max_split_depth: int = 4
+    max_batch_attempts: int = 20
+    transient_retries: int = 2
+    _active_budget: RequestBudget | None = field(default=None, repr=False)
+    _last_cache_hits: int = field(default=0, repr=False)
 
     @property
     def complete(self) -> bool:
         return len(self.finished) == len(self.tasks)
+
+    @property
+    def needs_table_preparation(self) -> bool:
+        return self.translated_table is None or (
+            bool(getattr(self.patent_data, "control_activity", ([], []))[1])
+            and getattr(self, "translated_controls", None) is None
+        )
 
     def text_health(self, sections: dict[str, str] | None = None):
         return analyze_section_overlap(self.sections() if sections is None else sections)
 
     def diagnostic_rows(self) -> list[dict[str, object]]:
         return [diagnostic.to_row() for diagnostic in getattr(self, "diagnostics", ())]
+
+    def request_rows(self) -> list[dict[str, object]]:
+        return [
+            {"Этап": diagnostic.label, "Назначение": event.get("task", "—"),
+             "Модель": event.get("model", "—"), "Время, с": event.get("elapsed_seconds", "—"),
+             "Ожидание, с": event.get("wait_seconds", "—"),
+             "Завершение": event.get("finish_reason", event.get("reason", "—")),
+             "Вход": event.get("prompt_tokens") if event.get("prompt_tokens") is not None else "н/д",
+             "Выход": event.get("completion_tokens") if event.get("completion_tokens") is not None else "н/д",
+             "Рассуждение": event.get("reasoning_tokens") if event.get("reasoning_tokens") is not None else "н/д"}
+            for diagnostic in self.diagnostics for event in diagnostic.events
+        ]
+
+    def attach_storage(self, store: TranslationStore, signature: str, *,
+                       base_signature: str = "", restore: bool = False) -> bool:
+        self.store = store
+        self.checkpoint_signature = signature
+        self.checkpoint_base = base_signature
+        if not restore:
+            return False
+        saved = store.load_checkpoint(signature)
+        exact = saved is not None
+        if not exact and base_signature:
+            saved = store.load_checkpoint("__latest__")
+            if not isinstance(saved, dict) or saved.get("base_signature") != base_signature:
+                return False
+        if not isinstance(saved, dict):
+            return False
+        labels = {task.label for task in self.tasks}
+        finished, raw = saved.get("finished"), saved.get("raw")
+        if not isinstance(finished, dict) or not isinstance(raw, dict):
+            return False
+        if set(finished) - labels or set(raw) - labels:
+            return False
+        task_hashes = {task.label: stable_hash(task) for task in self.tasks}
+        saved_hashes = saved.get("task_hashes", {})
+        compatible = labels if exact else {
+            label for label in labels if saved_hashes.get(label) == task_hashes[label]
+        }
+        if "DETAILED DESCRIPTION" not in compatible or "CLAIMS" not in compatible:
+            compatible.discard("SUMMARY")
+        self.finished = {label: value for label, value in finished.items() if label in compatible}
+        self.raw = {label: value for label, value in raw.items() if label in compatible}
+        self.translated_table = saved.get("translated_table")
+        self.translated_controls = saved.get("translated_controls")
+        self.paragraph_translations = {
+            label: values for label, values in (saved.get("paragraph_translations") or {}).items()
+            if label in compatible
+        }
+        self.translation_memory = saved.get("translation_memory") or {} if exact else {}
+        self.error = ""
+        return True
+
+    def _checkpoint(self) -> None:
+        if self.store is None or not self.checkpoint_signature:
+            return
+        payload = {
+            "finished": self.finished, "raw": self.raw,
+            "translated_table": self.translated_table,
+            "translated_controls": self.translated_controls,
+            "paragraph_translations": self.paragraph_translations,
+            "translation_memory": self.translation_memory,
+            "task_hashes": {task.label: stable_hash(task) for task in self.tasks},
+            "base_signature": self.checkpoint_base,
+        }
+        self.store.save_checkpoint(self.checkpoint_signature, payload)
+        if self.checkpoint_base:
+            self.store.save_checkpoint("__latest__", payload)
+
+    def accept_edited_paragraph(self, candidate: str) -> None:
+        issue = getattr(self, "translation_issue", None)
+        if not issue or issue[0] not in self.paragraph_translations:
+            raise ValueError("Нет незавершённого абзаца синтеза для исправления.")
+        label, fragment = issue
+        candidate = verify_edited_source_translation(fragment.source, candidate, self.source_ids)
+        guard = getattr(self.patent_data, "disclosure_guard", None)
+        if guard:
+            guard.validate({"EXAMPLES": candidate})
+        self.paragraph_translations[label][fragment.source] = candidate
+        self.translation_memory[fragment.source] = candidate
+        self.translation_issue = None
+        self.error = ""
+        self._checkpoint()
 
     def sections(self) -> dict[str, str]:
         paragraphs = {}
@@ -88,15 +197,24 @@ class DraftRun:
 
     def advance(self, service, progress) -> None:
         self.error = ""
-        if self.translated_table is None or (
-            getattr(self.patent_data, "control_activity", ([], []))[1]
-            and getattr(self, "translated_controls", None) is None
-        ):
+        self._active_budget = RequestBudget(self.max_translation_requests)
+
+        def stage_progress(label):
+            stage = f"Сохранено {len(self.finished)} из {len(self.tasks)} этапов · {label}"
+            progress(stage)
+
+            def report(operation):
+                progress(f"{stage} · {operation}")
+
+            return report
+
+        if self.needs_table_preparation:
             _reset_service_usage(service)
             started = perf_counter()
             status, validation = "error", "не выполнена"
             try:
-                self._prepare_table(service, progress)
+                self._prepare_table(service, stage_progress("Подготовка таблицы измерений"))
+                self._checkpoint()
                 status, validation = "ok", self._validation_status()
             except (YandexServiceError, ValueError) as error:
                 if isinstance(error, (InvalidJSONResponseError, ValueError)):
@@ -106,14 +224,28 @@ class DraftRun:
                 self._record_diagnostic(service, started, status, validation)
             if status == "error":
                 return
+        source_group_done = False
         for task in self.tasks:
             if task.label in self.finished:
+                continue
+            if (self.max_workers > 1 and callable(getattr(service, "fork", None))
+                    and task.section == "EXAMPLES" and task.verified_text):
+                if not source_group_done:
+                    self._advance_source_group(
+                        service, lambda operation: progress(
+                            f"Сохранено {len(self.finished)} из {len(self.tasks)} этапов · EXAMPLES · {operation}"
+                        ),
+                    )
+                    source_group_done = True
+                    if self.error:
+                        return
                 continue
             _reset_service_usage(service)
             started = perf_counter()
             status, validation = "error", "не выполнена"
             response = self.raw.get(task.label)
             try:
+                report = stage_progress(task.label)
                 if response is None:
                     prompt = task.prompt
                     if task.section == "SUMMARY":
@@ -124,9 +256,9 @@ class DraftRun:
                         )
                         prompt += "\n\nPrepared structural sections:\n" + context
                     response = self.raw[task.label] = (
-                        task.verified_text or _request(service, task, prompt, progress)
+                        task.verified_text or _request(service, task, prompt, report)
                     )
-                text = self._prepare(service, task, response, progress)
+                text = self._prepare(service, task, response, report)
                 guard = getattr(self.patent_data, "disclosure_guard", None)
                 if guard:
                     try:
@@ -136,9 +268,14 @@ class DraftRun:
                             self.raw.pop(task.label, None)
                         raise
                 self.finished[task.label] = text
+                self._checkpoint()
+                if getattr(self, "translation_issue", None) and self.translation_issue[0] == task.label:
+                    self.translation_issue = None
                 status, validation = "ok", self._validation_status(task)
             except (YandexServiceError, ValueError) as error:
-                if isinstance(error, (InvalidJSONResponseError, ValueError)):
+                if isinstance(error, FragmentTranslationError):
+                    self.translation_issue = task.label, error
+                if isinstance(error, (FragmentTranslationError, InvalidJSONResponseError, ValueError)):
                     validation = "ошибка проверки ответа"
                 detail = str(error).removeprefix(f"{task.label}. ")
                 self.error = f"{task.label}: {detail}"
@@ -147,7 +284,82 @@ class DraftRun:
             if status == "error":
                 return
 
-    def _record_diagnostic(self, service, started, status, validation, task=None, response=None) -> None:
+    def _advance_source_group(self, service, progress) -> None:
+        """Translate unique verified source fragments concurrently, then commit in source order."""
+        tasks = [task for task in self.tasks if task.section == "EXAMPLES" and task.verified_text
+                 and task.label not in self.finished]
+        if not tasks:
+            return
+        _reset_service_usage(service)
+        started = perf_counter()
+        status = "error"
+        draft = {task.label: (task.verified_text if task.source_synthesis else
+                              clean_section_text(task.section, task.verified_text)) for task in tasks}
+        for task in tasks:
+            self.raw.setdefault(task.label, task.verified_text)
+        issue = getattr(self, "translation_issue", None)
+        retry_source = issue[1].source if issue and issue[0] in draft else None
+        problem = None
+        try:
+            translated, table = _translate_document(
+                service, draft, self.translated_table or ([], []), self.source_ids,
+                progress_callback=progress, clean_sections=False, protected=True,
+                accepted=self.translation_memory, reuse=self.translation_memory,
+                retry_source=retry_source, store=self.store, max_workers=self.max_workers,
+                batch_chars=self.translation_batch_chars,
+                on_verified=self._checkpoint, request_budget=self._active_budget,
+                max_split_depth=self.max_split_depth, max_attempts=self.max_batch_attempts,
+                transient_retries=self.transient_retries,
+                verified_validator=(lambda value: self.patent_data.disclosure_guard.validate({"EXAMPLES": value}))
+                if self.patent_data and self.patent_data.disclosure_guard else None,
+            )
+            self.translated_table = table
+        except (YandexServiceError, ValueError) as error:
+            problem = error
+            translated = {}
+        identifiers = set(self.source_ids)
+        id_pattern = _literal_identifier_pattern(identifiers)
+        for task in tasks:
+            parts, separators = _split_translation_parts(
+                draft[task.label], True, min(self.translation_batch_chars, 1600),
+            )
+            self.paragraph_translations[task.label] = {
+                part: self.translation_memory[part] for part in parts if part in self.translation_memory
+            }
+            if any(_contains_russian(part, id_pattern) and part not in self.translation_memory
+                   for part in parts):
+                continue
+            text = translated.get(task.label) or _join_translation_parts(parts, separators, self.translation_memory)
+            guard = getattr(self.patent_data, "disclosure_guard", None)
+            try:
+                if not text.strip():
+                    raise ValueError("Пустой перевод исходного примера.")
+                if guard:
+                    guard.validate({"EXAMPLES": text})
+            except ValueError as error:
+                problem = problem or error
+                continue
+            self.finished[task.label] = text
+            self._checkpoint()
+            progress(f"проверен {task.label}")
+        if problem:
+            if isinstance(problem, FragmentTranslationError):
+                source_label = next((task.label for task in tasks if problem.source in draft[task.label]),
+                                    tasks[0].label)
+                self.translation_issue = source_label, problem
+                self.error = f"{source_label}: {problem}"
+            else:
+                self.error = f"EXAMPLES: {problem}"
+        elif all(task.label in self.finished for task in tasks):
+            status = "ok"
+            self.translation_issue = None
+        else:
+            self.error = "EXAMPLES: Некоторые исходные фрагменты не получили проверенный перевод."
+        self._record_diagnostic(service, started, status, "ok" if status == "ok" else "ошибка проверки ответа",
+                                label_override="Перевод исходных примеров", section_override="EXAMPLES")
+
+    def _record_diagnostic(self, service, started, status, validation, task=None, response=None,
+                           label_override=None, section_override=None) -> None:
         duration = perf_counter() - started
         split = None
         split_ok = None
@@ -163,8 +375,8 @@ class DraftRun:
         elif task and task.section == "CLAIMS":
             json_result = "Объект обработан" if response is not None else "Объект не принят"
         diagnostic = StageDiagnostic(
-            label=task.label if task else "Подготовка таблицы измерений",
-            section=task.section if task else "",
+            label=label_override or (task.label if task else "Подготовка таблицы измерений"),
+            section=section_override or (task.section if task else ""),
             duration_seconds=duration,
             usage=_service_usage(service),
             split=split,
@@ -172,7 +384,10 @@ class DraftRun:
             validation=validation,
             status=status,
             json_result=json_result,
+            cache_hits=max(0, (self.store.hits if self.store else 0) - self._last_cache_hits),
+            events=tuple(getattr(service, "request_events", lambda: ())()),
         )
+        self._last_cache_hits = self.store.hits if self.store else 0
         if not hasattr(self, "diagnostics"):
             self.diagnostics = []
         self.diagnostics.append(diagnostic)
@@ -195,13 +410,15 @@ class DraftRun:
     def _prepare_table(self, service, progress) -> None:
         if self.translated_table is None:
             table = self.patent_data.activity_table if self.patent_data else ([], [])
-            _, self.translated_table = prepare_english_document(
+            _, self.translated_table = _translate_document(
                 service, {}, table, self.source_ids, progress_callback=progress,
+                request_budget=self._active_budget,
             )
         if getattr(self, "translated_controls", None) is None:
             table = getattr(self.patent_data, "control_activity", ([], []))
-            _, self.translated_controls = prepare_english_document(
+            _, self.translated_controls = _translate_document(
                 service, {}, table, self.source_ids, progress_callback=progress,
+                request_budget=self._active_budget,
             )
 
     def _prepare(self, service, task, text, progress) -> str | dict[str, str]:
@@ -222,9 +439,29 @@ class DraftRun:
                 self.patent_data, include_values=self.patent_data.markush is None,
             )
             text = "\n\n".join(part for part in (text, activity) if part.strip())
-        draft, self.translated_table = prepare_english_document(
+        source_translation = task.section == "EXAMPLES" and bool(task.verified_text)
+        if source_translation and not hasattr(self, "paragraph_translations"):
+            self.paragraph_translations = {}
+        accepted = self.paragraph_translations.setdefault(task.label, {}) if source_translation else None
+        if source_translation and not hasattr(self, "translation_memory"):
+            self.translation_memory = {}
+        issue = getattr(self, "translation_issue", None)
+        retry_source = issue[1].source if issue and issue[0] == task.label else None
+        draft, self.translated_table = _translate_document(
             service, {task.section: text}, self.translated_table or ([], []),
-            self.source_ids, progress_callback=progress, clean_sections=False,
+            self.source_ids, progress_callback=progress, clean_sections=False, protected=source_translation,
+            accepted=accepted, retry_source=retry_source,
+            reuse=self.translation_memory if source_translation else None,
+            store=self.store if source_translation else None,
+            max_workers=self.max_workers if source_translation else 1,
+            batch_chars=self.translation_batch_chars if source_translation else None,
+            on_verified=self._checkpoint if source_translation else None,
+            verified_validator=(lambda value: self.patent_data.disclosure_guard.validate({"EXAMPLES": value}))
+            if source_translation and self.patent_data and self.patent_data.disclosure_guard else None,
+            request_budget=self._active_budget,
+            max_split_depth=self.max_split_depth,
+            max_attempts=self.max_batch_attempts,
+            transient_retries=self.transient_retries,
         )
         text = draft[task.section]
         if task.section in {"TECHNICAL FIELD", "SUMMARY"}:
@@ -250,9 +487,10 @@ class DraftRun:
         if unsupported_disclaimers(technical, self.patent_data):
             technical = remove_unsupported_disclaimers(technical, self.patent_data)
         parts = {**parts, "TECHNICAL FIELD": self._with_technical_targets(technical)}
-        draft, self.translated_table = prepare_english_document(
+        draft, self.translated_table = _translate_document(
             service, parts, self.translated_table or ([], []), self.source_ids,
             progress_callback=progress, clean_sections=False,
+            request_budget=self._active_budget,
         )
         technical = draft["TECHNICAL FIELD"]
         if unsupported_disclaimers(technical, self.patent_data):
@@ -270,6 +508,18 @@ class DraftRun:
             return text
         statement = f"The disclosed compounds were evaluated in assays concerning {', '.join(missing)}."
         return "\n\n".join(filter(str.strip, (text, statement)))
+
+
+def _translate_document(service, *args, **kwargs):
+    select = getattr(service, "for_translation", None)
+    translator = select() if callable(select) else service
+    try:
+        return prepare_english_document(translator, *args, **kwargs)
+    finally:
+        if translator is not service:
+            merge = getattr(service, "merge_usage", None)
+            if callable(merge):
+                merge(translator)
 
 
 def _reset_service_usage(service) -> None:
@@ -299,6 +549,7 @@ def _service_usage(service) -> StageUsage | None:
         reasoning_tokens=value("reasoning_tokens"),
         total_tokens=value("total_tokens"),
         requests=requests,
+        retries=value("retries") or 0,
     )
 
 
@@ -307,14 +558,17 @@ def _request(service, task, prompt, progress) -> str | dict[str, str]:
     generate = service.generate_json if json_task else service.complete
     if task.section == "FRONT MATTER":
         generate = getattr(service, "generate_strict_json", generate)
-    progress(f"Генерация {task.label}…")
+    progress("Формирование раздела")
     try:
         result = generate(
             SYSTEM_PATENT_EXPERT, prompt, max_completion_tokens=task.limit, task=task.label,
         )
     except TruncatedResponseError:
         logger.warning("%s: finish_reason=length; retry_limit=%d", task.label, task.limit * 2)
-        progress(f"{task.label}: ответ обрезался. Повторяю этот этап с большим лимитом.")
+        note = getattr(service, "record_retry", None)
+        if callable(note):
+            note("token_limit_section")
+        progress("Повтор запроса после усечённого ответа")
         result = generate(
             SYSTEM_PATENT_EXPERT, prompt, max_completion_tokens=task.limit * 2, task=task.label,
         )

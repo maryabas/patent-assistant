@@ -36,6 +36,10 @@ def measurement_key(measurement):
     return measurement.target, measurement.parameter, canonical_unit(measurement.unit)
 
 
+def is_mass_to_charge(parameter):
+    return re.fullmatch(r"m\s*[/⁄]\s*z", parameter.strip(), re.IGNORECASE) is not None
+
+
 def decimal(value):
     return Decimal(value.replace(",", ".").replace("−", "-"))
 

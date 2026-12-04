@@ -1,9 +1,11 @@
 from dataclasses import replace
 import logging
+import sqlite3
 import sys
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from time import perf_counter
 
 import pandas as pd
 import streamlit as st
@@ -20,6 +22,8 @@ from patent_markush import FixedStructureReport, analyse_markush
 from patent_validation import build_validation
 from patent_project import disclosure_guard, draft_data, markush_inputs
 from patent_review_ui import correct_sources, disclosure_settings, show_review
+from translation_store import TranslationStore, default_store_path, stable_hash
+from document_language import TRANSLATION_PROMPT_VERSION, TRANSLATION_VALIDATION_VERSION
 
 
 logging.basicConfig(
@@ -30,13 +34,22 @@ logging.basicConfig(
 logger = logging.getLogger("ai_assistant.app")
 
 
+def record_time(stage: str, duration: float) -> None:
+    st.session_state.setdefault("performance_events", []).append(
+        {"Этап": stage, "Время, с": round(duration, 2)}
+    )
+
+
 def build_downloads(draft, activity_table, compounds, *, title="DRAFT INTERNATIONAL PATENT APPLICATION",
-                    markush=None, patent_data=None, english_only=True):
+                    markush=None, patent_data=None, english_only=True, timing=None):
     buffer = BytesIO()
+    started = perf_counter()
     PatentWorkflow.export_to_docx(
         draft, buffer, activity_table=activity_table, compounds=compounds,
         title=title, markush=markush, patent_data=patent_data, english_only=english_only,
     )
+    if timing:
+        timing("Формирование DOCX", perf_counter() - started)
     word = buffer.getvalue()
     try:
         pdf = docx_to_pdf(word)
@@ -46,9 +59,12 @@ def build_downloads(draft, activity_table, compounds, *, title="DRAFT INTERNATIO
     return word, pdf
 
 
-def show_validation(report):
+def show_validation(report, *, partial=False):
     if report.ok and not report.issues:
-        st.success("Проверка данных: противоречий не найдено.")
+        if partial:
+            st.caption("В сохранённых разделах проверка данных не выявила противоречий.")
+        else:
+            st.success("Проверка данных: противоречий не найдено.")
         return
     if not report.ok:
         st.error("Проверка данных нашла ошибки. Экспорт заблокирован до их устранения.")
@@ -128,15 +144,26 @@ with st.container(border=True):
                  "и требованиями к заявке. Проверьте предложенные настройки перед генерацией.",
         )
     with st.expander("Параметры проверки"):
+        project_name = st.text_input("Название проекта для локального кэша").strip()
         compound_limit = st.number_input("Предел числа соединений", min_value=1, max_value=50, value=50,
                                          help="Предел относится к соединениям. Число документов от него не зависит.")
         review_only = st.checkbox("Только локальная сверка")
+        use_cache = st.checkbox("Сохранять проверенные переводы локально", value=True)
+        parallel_requests = st.selectbox("Одновременных запросов перевода", (1, 2, 4), index=1)
+        translation_batch_chars = st.selectbox("Размер пакета перевода, символов", (1200, 1600, 2400, 5000), index=2)
+        max_translation_requests = st.number_input("Предел запросов перевода за один запуск", 1, 300, 80)
+        max_batch_attempts = st.number_input("Предел попыток на пакет", 1, 50, 20)
+        max_split_depth = st.number_input("Предел глубины дробления", 0, 8, 4)
+        transient_retries = st.number_input("Повторов при временной ошибке API", 0, 4, 2)
+        request_timeout = st.number_input("Тайм-аут одного запроса, с", 30, 600, 180)
+        translation_model_choice = st.text_input("Отдельная модель перевода (необязательно)").strip()
+        confirm_translation_model = st.checkbox("Подтверждаю выбор отдельной модели перевода")
     check_files = st.button("Проверить файлы", type="primary", disabled=not sdf_files)
 
 requirement_files = [requirement] if requirement else []
 upload_groups = (sdf_files, result_files, synthesis_files, biology_files, analytical_files, method_files, requirement_files)
 input_signature = tuple(tuple(sorted((f.name, sha256(f.getvalue()).digest()) for f in files))
-                        for files in upload_groups) + (compound_limit, review_only)
+                        for files in upload_groups) + (compound_limit, review_only, project_name)
 if st.session_state.get("input_signature") != input_signature:
     st.session_state["input_signature"] = input_signature
     dependent = {"inputs", "synthesis_schemes", "source_review", "extended_intake", "source_downloads",
@@ -148,13 +175,14 @@ if st.session_state.get("input_signature") != input_signature:
             st.session_state.pop(key, None)
 
 if check_files:
+    st.session_state["performance_events"] = []
     for key in ("inputs", "source_review", "preparation_error"):
         st.session_state.pop(key, None)
     try:
         reviewed = review_materials(
             structures=sdf_files, results=result_files, syntheses=synthesis_files, biology=biology_files,
             analytical_methods=analytical_files, methods=method_files, requirements=requirement_files,
-            compound_limit=compound_limit,
+            compound_limit=compound_limit, timing=record_time,
         )
     except ValueError as error:
         st.session_state["preparation_error"] = str(error)
@@ -193,8 +221,10 @@ if st.session_state.get("working_signature") != working_signature:
 st.divider()
 st.subheader("Структурные группы")
 if st.button("Сгруппировать соединения"):
+    started = perf_counter()
     with st.spinner("Сравниваю загруженные структуры…"):
         st.session_state["structure_groups"] = propose_groups(compounds, use_reference=False)
+    record_time("Химическая группировка", perf_counter() - started)
     st.session_state.pop("group_reviews", None)
 
 default_scope = "Весь набор"
@@ -254,6 +284,7 @@ if existing_markush and existing_markush[0] != markush_signature:
 if st.button("Рассчитать варианты Маркуша"):
     st.session_state.pop('markush_report', None)
     try:
+        started = perf_counter()
         with st.spinner("Проверка каркаса по исходным структурам…"):
             reviewed = [row for row in compounds if group_members is None or row["patent_id"] in group_members]
             if len(reviewed) == 1:
@@ -263,6 +294,7 @@ if st.button("Рассчитать варианты Маркуша"):
             else:
                 calculated, fallback = group_markush(reviewed, core)
             st.session_state["markush_report"] = (markush_signature, calculated, fallback)
+        record_time("Построение формулы Маркуша", perf_counter() - started)
     except (ValueError, RuntimeError) as error:
         st.error(f"Каркас для черновика не рассчитан. {error}")
 
@@ -311,10 +343,17 @@ if 'markush_report' in st.session_state and st.session_state['markush_report'][0
     approval_key = 'approve_' + sha256(repr((input_signature, markush_signature, scope_variant)).encode()).hexdigest()
     approved = st.checkbox("Подтверждаю каркас, позиции и охват для черновика", key=approval_key)
     scope = report.model_data(scope_variant)
-    run_signature = (markush_signature, scope_variant, config, prior_art)
+    run_signature = (markush_signature, scope_variant, config, prior_art,
+                     translation_model_choice if confirm_translation_model else "", request_timeout)
+    started = perf_counter()
     patent_data = (draft_data(working, config, presentation, guard, report, scope_variant, prior_art)
                    if presentation is not None else None)
+    if patent_data:
+        record_time("Подготовка данных заявки", perf_counter() - started)
+    started = perf_counter()
     validation = build_validation(patent_data) if patent_data else None
+    if patent_data:
+        record_time("Валидация", perf_counter() - started)
     st.session_state["patent_data"] = patent_data
     st.session_state["validation"] = validation
     if validation and "draft_run" not in st.session_state:
@@ -325,32 +364,114 @@ if 'markush_report' in st.session_state and st.session_state['markush_report'][0
         for section in SECTION_ORDER:
             st.session_state.pop(f"draft_edit_{section}", None)
     run = st.session_state.get("draft_run") if previous_scope == run_signature else None
-    label = "Продолжить с места сбоя" if run and not run.complete else "Сформировать патентную заявку"
-    if st.button(label, type="primary", disabled=not (approved and disclosure_confirmed and validation and validation.ok)):
-        if run is None or run.complete:
+    project_identity = stable_hash((input_signature[:2], project_name))
+    if st.button("Очистить локальный кэш этого проекта", key="clear_translation_cache"):
+        try:
+            temporary_store = TranslationStore(default_store_path(), project_identity)
+            temporary_store.clear_project()
+            temporary_store.close()
+            if run:
+                run.translation_memory.clear()
+            st.success("Локальный кэш проекта очищен. Уже сохранённые разделы текущей вкладки оставлены.")
+        except (OSError, sqlite3.Error):
+            st.error("Не удалось очистить локальный кэш проекта.")
+    label = "Продолжить генерацию" if run and not run.complete else "Сформировать патентную заявку"
+    if st.button(label, key="run_patent_generation", type="primary",
+                 disabled=not (approved and disclosure_confirmed and validation and validation.ok)):
+        new_run = run is None or run.complete
+        if new_run:
             run = start_draft(compounds, "", "", scope, patent_data=patent_data)
             st.session_state["draft_run"] = run
             st.session_state["run_scope"] = run_signature
             for section in SECTION_ORDER:
                 st.session_state.pop(f"draft_edit_{section}", None)
-        with st.status("Генерация черновика…", expanded=True) as status:
+        with st.status("Генерация черновика…", expanded=False) as status:
             try:
-                run.advance(YandexQwenService(), status.write)
+                model_option = ({"translation_model_name": translation_model_choice}
+                                if translation_model_choice and confirm_translation_model else {})
+                if request_timeout != 180:
+                    model_option["request_timeout_seconds"] = request_timeout
+                service = YandexQwenService(**model_option)
+                run.max_workers = parallel_requests
+                run.translation_batch_chars = translation_batch_chars
+                run.max_translation_requests = max_translation_requests
+                run.max_batch_attempts = max_batch_attempts
+                run.max_split_depth = max_split_depth
+                run.transient_retries = transient_retries
+                if use_cache:
+                    if run.store is None:
+                        try:
+                            store = TranslationStore(default_store_path(), project_identity)
+                        except (OSError, sqlite3.Error):
+                            store = None
+                            status.update(label="Локальный кэш недоступен; генерация продолжается")
+                        if store is not None:
+                            checkpoint_base = stable_hash((
+                                scope, config, patent_data.activity_table,
+                                patent_data.control_activity,
+                                getattr(service, "model_uri", type(service).__qualname__),
+                                getattr(service, "translation_model_name", None),
+                                getattr(service, "request_timeout_seconds", 180.0),
+                                TRANSLATION_PROMPT_VERSION, TRANSLATION_VALIDATION_VERSION,
+                            ))
+                            checkpoint_signature = stable_hash((checkpoint_base, run.tasks))
+                            if run.attach_storage(store, checkpoint_signature,
+                                                  base_signature=checkpoint_base, restore=new_run):
+                                status.update(label=f"Восстановлено {len(run.finished)} проверенных этапов")
+                else:
+                    run.store = None
+                started = perf_counter()
+                elapsed_note = st.empty()
+                def report_progress(message):
+                    status.update(label=message)
+                    elapsed_note.caption(f"Прошло {perf_counter() - started:.0f} с")
+                run.advance(service, report_progress)
             except YandexServiceError as error:
                 run.error = f"Подключение к Yandex AI Studio: {error}"
+            except (OSError, sqlite3.Error):
+                run.error = "Локальное хранилище недоступно. Проверьте права на каталог приложения."
             except Exception:
                 logger.error("Неожиданная ошибка генерации.")
                 run.error = "Генерация приостановлена из-за неожиданной ошибки."
             if run.error:
                 status.update(label="Генерация приостановлена", state="error")
-            else:
+            elif run.complete:
                 status.update(label="Разделы сформированы", state="complete", expanded=False)
+            else:
+                status.update(label="Генерация не завершена", state="complete", expanded=False)
         st.rerun()
 
 if 'draft_run' in st.session_state:
     run = st.session_state['draft_run']
     if run.error:
         st.error(run.error)
+        if issue := getattr(run, "translation_issue", None):
+            task_label, fragment = issue
+            with st.expander("Абзац для сверки"):
+                st.caption(f"{task_label} · {fragment.location}")
+                st.markdown("**Исходный текст**")
+                st.text(fragment.source)
+                if fragment.candidate:
+                    st.markdown("**Отклонённый перевод**")
+                    st.text(fragment.candidate)
+                if task_label in getattr(run, "paragraph_translations", {}):
+                    key = "draft_edit_fragment_" + sha256(repr((task_label, fragment.source)).encode()).hexdigest()
+                    edited = st.text_area("Исправленный перевод абзаца", key=key)
+                    if st.button("Подтвердить перевод после сверки", key=key + "_confirm", disabled=not edited.strip()):
+                        try:
+                            run.accept_edited_paragraph(edited)
+                        except ValueError as error:
+                            st.error(str(error))
+                        else:
+                            st.success("Абзац сохранён. Нажмите «Продолжить генерацию».")
+    if not run.complete:
+        remaining = [task for task in run.tasks if task.label not in run.finished]
+        pending_sections = {section for task in remaining for section in (task.covers or (task.section,))}
+        pending_text = ", ".join(section for section in SECTION_ORDER if section in pending_sections)
+        needs_table = getattr(run, "needs_table_preparation", run.translated_table is None)
+        next_stage = "Подготовка таблицы измерений" if needs_table else remaining[0].label
+        st.info(f"Черновик не завершён. Следующий этап — {next_stage}.\n\n"
+                f"Осталось завершить разделы {pending_text}.")
     st.caption(f"Сохранено этапов: {len(run.finished)} из {len(run.tasks)}. Прогресс хранится в текущей вкладке.")
     generated_draft = run.sections()
     draft = generated_draft.copy()
@@ -372,12 +493,20 @@ if 'draft_run' in st.session_state:
         diagnostics = run.diagnostic_rows()
         if diagnostics:
             st.dataframe(pd.DataFrame(diagnostics), hide_index=True)
+            st.caption(f"Завершено {len(run.finished)} из {len(run.tasks)} задач. "
+                       f"Запросов: {sum(row['Запросов'] for row in diagnostics)}; "
+                       f"повторов: {sum(row['Повторов'] for row in diagnostics)}; "
+                       f"попаданий в локальный кэш: {sum(row['Из кэша'] for row in diagnostics)}.")
+        if events := run.request_rows():
+            st.dataframe(pd.DataFrame(events), hide_index=True)
+        if timings := st.session_state.get("performance_events"):
+            st.dataframe(pd.DataFrame(timings), hide_index=True)
         st.text(run.text_health(draft).to_text())
     if draft:
         patent_data = run.patent_data or st.session_state.get('patent_data')
         validation = build_validation(patent_data, draft, complete=run.complete) if patent_data else st.session_state.get('validation')
         if validation:
-            show_validation(validation)
+            show_validation(validation, partial=not run.complete)
         try:
             if validation and not validation.ok:
                 raise ValueError("Исправьте ошибки проверки данных перед скачиванием.")
@@ -393,6 +522,7 @@ if 'draft_run' in st.session_state:
             files = build_downloads(
                 draft, export_table, export_compounds, title=title,
                 markush=patent_data.markush_evidence if patent_data else None, patent_data=patent_data,
+                timing=record_time,
             )
         except ValueError as error:
             st.error(f"Экспорт проекта приостановлен. {error}")

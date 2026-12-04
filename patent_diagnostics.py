@@ -18,13 +18,11 @@ class StageUsage:
     reasoning_tokens: int | None = None
     total_tokens: int | None = None
     requests: int = 0
+    retries: int = 0
 
     @property
     def reported(self) -> bool:
-        return self.requests > 0 and any(
-            value is not None
-            for value in (self.prompt_tokens, self.completion_tokens, self.total_tokens)
-        )
+        return self.requests > 0
 
 
 @dataclass(frozen=True)
@@ -38,6 +36,8 @@ class StageDiagnostic:
     validation: str
     status: str
     json_result: str = "—"
+    cache_hits: int = 0
+    events: tuple[dict[str, object], ...] = ()
 
     def to_row(self) -> dict[str, object]:
         usage = self.usage if self.usage and self.usage.reported else None
@@ -45,8 +45,13 @@ class StageDiagnostic:
             "Этап": self.label,
             "Раздел": self.section or "—",
             "Длительность, с": f"{self.duration_seconds:.2f}",
+            "Запросов": usage.requests if usage else 0,
+            "Повторов": usage.retries if usage else 0,
+            "Из кэша": self.cache_hits,
             "Входные токены": _token_value(usage, "prompt_tokens"),
             "Выходные токены": _token_value(usage, "completion_tokens"),
+            "Токены рассуждения": _token_value(usage, "reasoning_tokens"),
+            "Сумма времени запросов, с": f"{sum(float(event.get('elapsed_seconds') or 0) for event in self.events if event.get('type') == 'request'):.2f}",
             "JSON и разделение": self.split_text(),
             "Валидация": self.validation,
             "Статус": self.status,
@@ -65,6 +70,9 @@ class StageDiagnostic:
             f"длительность={self.duration_seconds:.2f}с | "
             f"вход={_token_value(usage, 'prompt_tokens')} | "
             f"выход={_token_value(usage, 'completion_tokens')} | "
+            f"рассуждение={_token_value(usage, 'reasoning_tokens')} | "
+            f"запросов={usage.requests if usage else 0} | повторов={usage.retries if usage else 0} | "
+            f"из_кэша={self.cache_hits} | "
             f"разделение={self.split_text()} | валидация={self.validation} | статус={self.status}"
         )
 

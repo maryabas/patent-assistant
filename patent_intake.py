@@ -9,6 +9,7 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 from pathlib import Path
 import re
+from time import perf_counter
 from zipfile import BadZipFile
 
 from openpyxl import load_workbook
@@ -60,9 +61,17 @@ STUDY_PATTERNS = (
     ("LC–MS", r"\blc[\s–-]*ms\b"),
     ("NMR", r"\b(?:nmr|ямр)\b"),
 )
-ANALYTICAL_VALUES = (
-    ("tR", re.compile(rf"\b(?:t\s*R|R\s*t|retention time|время удерживания)\s*[:=]\s*({NUMBER})\s*(мин(?:\.|ут[аы]?)?|min\.?|с\b|s\b)", re.I)),
-    ("m/z", re.compile(rf"(?:\bm\s*/\s*z|\(?\[\s*M\s*[+−-]\s*\w+\s*\]\)?\s*[+−⁺⁻-]?|\(\s*M\s*[+−-]\s*\w+\s*\)\s*[+−⁺⁻-]?)\s*[:=]?\s*({NUMBER})", re.I)),
+RETENTION_TIME = re.compile(
+    rf"\b(?:t\s*R|R\s*t|retention time|время удерживания)\s*[:=]\s*({NUMBER})\s*"
+    r"(мин(?:\.|ут[аы]?)?|min\.?|с\b|s\b)", re.I,
+)
+ION_FORMULA = r"\s*\d*M(?:\s*[+−-]\s*[A-Za-z0-9]+)+\s*"
+ION_CHARGE = r"(?:[ \t]*[0-9⁰¹²³⁴⁵⁶⁷⁸⁹]{0,2}[+−⁺⁻-])?"
+MASS_ION = rf"(?:\([ \t]*\[{ION_FORMULA}\]{ION_CHARGE}[ \t]*\)|\[{ION_FORMULA}\]|\({ION_FORMULA}\)){ION_CHARGE}"
+MASS_TO_CHARGE = re.compile(
+    rf"\bm[ \t]*[/⁄][ \t]*z\b[ \t]*[:=]?[ \t]*(?P<labelled>{NUMBER})(?:[ \t]*(?P<labelled_ion>{MASS_ION}))?"
+    rf"|(?<![\w.,])(?P<value_first>{NUMBER})[ \t]*(?P<ion_last>{MASS_ION})"
+    rf"|(?P<ion_first>{MASS_ION})[ \t]*[:=]?[ \t]*(?P<value_last>{NUMBER})", re.I,
 )
 NMR_SEGMENT = re.compile(r"\b(?:nmr|ямр)\b[^\r\nδ]*\bδ\s*[:=]?\s*([^\r\n]+)", re.I)
 NMR_PEAK = re.compile(rf"(?P<shift>{NUMBER}(?:\s*[-–−]\s*{NUMBER})?)\s*(?P<assignment>\([^()]+\))")
@@ -346,9 +355,9 @@ def _document_notes(blocks, file, kind, known_ids):
                 block_kind = "heading"
             elif NOTE_GAP.search(block.text) and not ANALYTICAL_MARKER.search(block.text):
                 block_kind = "missing_synthesis"
-            elif ANALYTICAL_MARKER.search(block.text) or re.search(r"\bm/z\b", block.text):
+            elif ANALYTICAL_MARKER.search(block.text) or MASS_TO_CHARGE.search(block.text):
                 block_kind = "analytical"
-                if re.search(r"\b(?:LC[\s–-]*MS|HRMS|m/z)\b|\[M\s*[+−-]", block.text, re.I):
+                if re.search(r"\b(?:LC[\s–-]*MS|HRMS|m/z)\b|\[M\s*[+−-]", block.text, re.I) or MASS_TO_CHARGE.search(block.text):
                     notes.append(SourceNote(block_kind, source, block.text, "LC–MS"))
                 if re.search(r"\b(?:NMR|ЯМР)\b", block.text, re.I):
                     notes.append(SourceNote(block_kind, source, block.text, "NMR"))
@@ -388,10 +397,13 @@ def _analytical_measurements(note, compound_id):
     values = []
     section = (("section", note.source.section),)
     if note.study == "LC–MS":
-        for name, pattern in ANALYTICAL_VALUES:
-            for match in pattern.finditer(note.text):
-                unit = match[2] if name == "tR" else ""
-                values.append(_make_measurement(note.study, name, unit, match[1], note.source, context=section))
+        for match in RETENTION_TIME.finditer(note.text):
+            values.append(_make_measurement(note.study, "tR", match[2], match[1], note.source, context=section))
+        for match in MASS_TO_CHARGE.finditer(note.text):
+            value = match["labelled"] or match["value_first"] or match["value_last"]
+            ion = match["labelled_ion"] or match["ion_last"] or match["ion_first"]
+            context = section + (("ion", ion),) if ion else section
+            values.append(_make_measurement(note.study, "m/z", "", value, note.source, context=context))
     elif note.study == "NMR":
         for segment in NMR_SEGMENT.finditer(note.text):
             units = re.search(r"\b(?:ppm|м\.?\s*д\.?)\b", segment[0], re.I)
@@ -448,13 +460,17 @@ def _file_inputs(files):
 
 
 def review_materials(*, structures, results=(), syntheses=(), biology=(), methods=(), requirements=(),
-                     analytical_methods=(), compound_limit=None):
+                     analytical_methods=(), compound_limit=None, timing=None):
     """Build the same PatentData model with source observations for internal review."""
+    started = perf_counter()
     files = list(_file_inputs((
         ("structure", structures), ("results", results), ("synthesis", syntheses),
         ("biology", biology), ("method", methods), ("analytical_method", analytical_methods),
         ("requirements", requirements),
     )))
+    if timing:
+        timing("Чтение файлов", perf_counter() - started)
+    started = perf_counter()
     parsed, issues = [], []
     control_structures = defaultdict(list)
     for kind, file, data in files:
@@ -481,6 +497,9 @@ def review_materials(*, structures, results=(), syntheses=(), biology=(), method
                 control_structures[normalize_source_id(identity)].append((record["smiles"], source))
             else:
                 parsed.append((record, source))
+    if timing:
+        timing("Извлечение структур", perf_counter() - started)
+    started = perf_counter()
 
     if compound_limit is not None and len(parsed) > compound_limit:
         raise ValueError(f"В файлах {len(parsed)} соединений. Текущий предел — {compound_limit}. "
@@ -530,6 +549,9 @@ def review_materials(*, structures, results=(), syntheses=(), biology=(), method
             continue
         source_notes.extend(notes)
         issues.extend(findings)
+    if timing:
+        timing("Извлечение документов и результатов", perf_counter() - started)
+    started = perf_counter()
 
     if not results:
         for record, source in parsed:
@@ -655,6 +677,8 @@ def review_materials(*, structures, results=(), syntheses=(), biology=(), method
         m for m in compound.measurements if m.status == "matched" and m.target not in {"LC–MS", "NMR"}
     )) for compound in compounds)
     assays = _build_assays(comparable)
+    if timing:
+        timing("Сопоставление соединений", perf_counter() - started)
     return PatentData(
         title="SOURCE REVIEW", compounds=tuple(compounds), assays=assays,
         targets=tuple(dict.fromkeys(assay.target for assay in assays)), activity_table=([], []),

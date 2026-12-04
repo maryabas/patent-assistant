@@ -13,6 +13,8 @@ STORE_VERSION = 1
 
 
 def default_store_path() -> Path:
+    if override := os.getenv("CHEMRAR_TRANSLATION_STORE"):
+        return Path(override)
     base = os.getenv("LOCALAPPDATA")
     if base:
         return Path(base) / "ChemRar" / "translation_cache.sqlite3"

@@ -9,6 +9,7 @@ __pycache__/
 *.py[cod]
 *.log
 .patent_state/
+.pytest_tmp/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm

@@ -234,6 +234,9 @@ def public_presentation(presentation, guard):
 
 def draft_data(data, config, presentation, guard, report, scope_variant, background=""):
     presentation = public_presentation(presentation, guard)
+    if getattr(report, "records", ()):
+        from patent_formula_integration import confirmed_records
+        confirmed_records(report, data.compounds)
     evidence = report.model_data(scope_variant)
     covered = set(evidence.get("covered_compounds", ())) or {c.patent_id for c in data.compounds}
     synthesis, public_compounds = [], []

@@ -2,6 +2,9 @@ CLAIMS_PROMPT = """Draft only claims supported by the supplied material, in Engl
 Do not claim therapeutic efficacy, a treatment, compositions, or additional forms
 unless the supplied material expressly supports them. Omit unsupported subject matter.
 The formula below is proposed and needs expert review. Do not expand it.
+Use only the supplied complete observed X/R assignments. Do not state that
+variables are independently selected unless independence is explicitly supported.
+Do not add a dependent claim unless its chemical scope truly lies within its parent.
 
 Proposed formula:
 {markush_info}

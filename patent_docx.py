@@ -64,7 +64,13 @@ def export_patent_docx(
     if any(SCHEME_MARKER.search(text) for heading, text in draft_sections.items() if heading != "EXAMPLES"):
         raise ValueError("Схемы синтеза должны находиться в разделе EXAMPLES.")
     grouped = (markush or {}).get("formulas", ())
-    images = getattr(patent_data.markush, "formula_images", ()) if patent_data else ()
+    records = tuple(getattr(patent_data.markush, "records", ())) if patent_data else ()
+    if records:
+        from patent_formula_integration import confirmed_records, validate_references
+        confirmed_records(patent_data.markush, patent_data.compounds)
+        validate_references(records, draft_sections)
+    images = tuple(record.image for record in records) if records else (
+        getattr(patent_data.markush, "formula_images", ()) if patent_data else ())
     if len(grouped) != len(images):
         raise ValueError("Для каждой групповой формулы нужен проверенный рисунок каркаса.")
     formula_images = dict(zip((formula["name"] for formula in grouped), images, strict=True))
@@ -87,7 +93,7 @@ def export_patent_docx(
         if heading == "CLAIMS":
             paragraph.paragraph_format.page_break_before = True
             if grouped:
-                _add_claims(document, claim_bodies, formula_images)
+                _add_claims(document, claim_bodies, None if records else formula_images)
                 continue
             if markush and any("Formula (I)" in body for body in claim_bodies):
                 picture = draw_scaffold(markush["core_smiles_with_numbered_attachment_atoms"])
@@ -103,7 +109,7 @@ def export_patent_docx(
                     content = "\n\n".join(filter(str.strip, (definitions, content)))
             else:
                 _add_formula(document, markush, patent_data, content)
-        blocks = _description_blocks(content, grouped if heading == "DETAILED DESCRIPTION" else ())
+        blocks = _description_blocks(content, grouped if heading == "DETAILED DESCRIPTION" and not records else ())
         for text, equation, formula in blocks:
             if formula:
                 _add_markush_tables(document, formula)
@@ -117,7 +123,10 @@ def export_patent_docx(
                 _insert_picture(document, scheme.visible_image(), scheme.caption, max_width=Cm(15.8))
             elif heading == "DETAILED DESCRIPTION" and text in formula_images:
                 document.add_heading(text, level=2)
-                _insert_picture(document, formula_images[text], text + ". Scaffold and attachment positions.")
+                _insert_picture(document, formula_images[text], text + ". Scaffold and attachment positions.",
+                                max_width=Cm(15.8))
+                if records:
+                    _add_record_definitions(document, next(record for record in records if record.name == text))
             elif heading in {"DETAILED DESCRIPTION", "EXAMPLES"} and text == "Biological Activity":
                 document.add_heading(text, level=2)
             elif heading == "EXAMPLES" and (
@@ -130,6 +139,10 @@ def export_patent_docx(
             else:
                 add_notation(document.add_paragraph(), text,
                              markush=bool(markush) and heading == "DETAILED DESCRIPTION")
+        if records and heading == "SUMMARY":
+            _insert_picture(document, records[0].image, records[0].name, max_width=Cm(12))
+        if records and heading == "DETAILED DESCRIPTION":
+            _add_formula_summary_table(document, records)
         if heading == "EXAMPLES":
             configured = patent_data is not None and patent_data.disclosure_guard is not None
             include_ids = patent_data is None or patent_data.include_source_ids
@@ -314,6 +327,44 @@ def _add_markush_tables(document, formula):
         columns = ["Compound", *positions[start:stop]]
         rows = [[row[0], *row[start + 1:stop + 1]] for row in formula["rows"]]
         _add_table(document, columns, rows, markush=True)
+
+
+def _add_record_definitions(document, record):
+    """Depict substituents whose exact graph cannot be named unambiguously."""
+    from markush_reports import _fragment_png
+
+    for label, _, variants in record.substituents:
+        for number, (smiles, description, _, _) in enumerate(variants, 1):
+            if "manual review" in description or "verify structure" in description:
+                _insert_picture(document, _fragment_png(smiles),
+                                f"{record.name}, {label}.{number}. Exact observed substituent structure.",
+                                max_width=Cm(9))
+
+
+def _add_formula_summary_table(document, records):
+    document.add_heading("Structural Formula Summary", level=2)
+    table = document.add_table(rows=1, cols=3)
+    table.style = "Table Grid"
+    table.autofit = False
+    widths = (Cm(3.0), Cm(8.5), Cm(4.5))
+    for column, width in zip(table.columns, widths, strict=True):
+        column.width = width
+    for cell, label in zip(table.rows[0].cells,
+                           ("Group", "Markush Structure", "Source Compounds"), strict=True):
+        cell.paragraphs[0].style = "Patent Table"
+        cell.paragraphs[0].add_run(label).bold = True
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    for record in records:
+        row = table.add_row()
+        row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+        for cell, width in zip(row.cells, widths, strict=True):
+            cell.width = width
+            cell.paragraphs[0].style = "Patent Table"
+        row.cells[0].paragraphs[0].add_run(f"{record.group_name}\n{record.name}")
+        image = Image.from_blob(record.image)
+        picture_width = min(widths[1] - Cm(0.5), Cm(5.2) * image.px_width // image.px_height)
+        row.cells[1].paragraphs[0].add_run().add_picture(BytesIO(record.image), width=picture_width)
+        row.cells[2].paragraphs[0].add_run(", ".join(record.compound_ids))
 
 
 def _add_table(document, columns, rows, *, markush=False):

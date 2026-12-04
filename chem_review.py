@@ -2,21 +2,19 @@
 from base64 import b64encode
 from dataclasses import dataclass
 from html import escape
-from hashlib import sha256
-from itertools import chain
-import json
-from pathlib import Path
 from typing import Any
+from hashlib import sha256
+from time import perf_counter
 
 from rdkit import Chem
 from rdkit.Chem import rdDepictor
 from rdkit.Chem.Draw import rdMolDraw2D
 
-from chem_markush_engine import (analyse_group, automatic_groups, atom_signature,
-                                 fragment_smiles_with_attachment_labels)
-
-
-GROUP_REFERENCE = Path(__file__).with_name("reference") / "ism_chemist_groups.json"
+from chem_markush_engine import (analyse_group, assemble_from_labeled_fragments,
+                                 atom_signature, automatic_groups,
+                                 fragment_smiles_with_attachment_labels,
+                                 groups_with_exact_count, scaffold_from_match,
+                                 describe_substituent_fragment, MCS_TIMEOUT)
 
 
 @dataclass(frozen=True)
@@ -39,26 +37,19 @@ class GroupReview:
     image: bytes
 
 
-def reference_groups(compounds: list[dict[str, Any]]) -> tuple[StructureGroup, ...]:
-    """An ID plus exact canonical structure identifies each reference member."""
-    actual = {str(c["original_id"]): (c["patent_id"], sha256(c["smiles"].encode()).hexdigest())
-              for c in compounds}
-    if GROUP_REFERENCE.is_file():
-        reference = json.loads(GROUP_REFERENCE.read_text(encoding="utf-8"))
-        if len(actual) == len(compounds) and {key: pair[1] for key, pair in actual.items()} == reference["structure_hashes"]:
-            return tuple(
-                StructureGroup(group["name"], tuple(actual[key][0] for key in group["source_ids"]))
-                for group in reference["groups"]
-            )
-    return ()
-
-
-def propose_groups(compounds: list[dict[str, Any]], *, use_reference=True) -> tuple[str, tuple[StructureGroup, ...]]:
-    if use_reference and (groups := reference_groups(compounds)):
-        return "Материалы химиков · ISM / USP1", groups
+def propose_groups(compounds: list[dict[str, Any]], *, use_reference=False,
+                   group_count: int | None = None) -> tuple[str, tuple[StructureGroup, ...]]:
+    """Group arbitrary structures; retain use_reference for caller compatibility."""
+    if not compounds:
+        raise ValueError("At least one compound is required for grouping.")
     molecules = [Chem.MolFromSmiles(c["smiles"]) for c in compounds]
-    clusters = automatic_groups(molecules)
-    return "Автоматическая группировка по сходству структур", tuple(
+    if any(molecule is None for molecule in molecules):
+        raise ValueError("A compound contains invalid SMILES.")
+    clusters = (automatic_groups(molecules) if group_count is None
+                else groups_with_exact_count(molecules, group_count))
+    method = ("Автоматическая группировка по сходству структур" if group_count is None
+              else f"Группировка на {group_count} групп по сходству структур")
+    return method, tuple(
         StructureGroup(f"Группа {number}", tuple(compounds[i]["patent_id"] for i in cluster))
         for number, cluster in enumerate(clusters, 1)
     )
@@ -104,14 +95,15 @@ def _draw_reference(molecule, match, atom_sites, substituent_sites):
     return drawer.GetDrawingText()
 
 
-def review_group(compounds: list[dict], group: StructureGroup) -> GroupReview:
+def review_group(compounds: list[dict], group: StructureGroup, *, analysis=None, timings=None) -> GroupReview:
     by_id = {compound["patent_id"]: compound for compound in compounds}
     chosen = [by_id[identifier] for identifier in group.members]
     mols = [Chem.MolFromSmiles(compound["smiles"]) for compound in chosen]
-    core_data = analyse_group(mols, list(group.members), list(range(len(mols))))
+    core_data = analysis if analysis is not None else analyse_group(
+        mols, list(group.members), list(range(len(mols))), timings=timings)
     core = core_data["core"]
     locations = core_data["variable_labels"]
-    sites = {key: f"R{i}" for i, key in enumerate(sorted(core_data["substituents"]), 1)}
+    sites = core_data["substituent_labels"]
     positions = tuple((label, str(index + 1)) for index, label in locations.items()) + tuple(
         (label, ", ".join(str(idx + 1) for idx in indices)) for indices, label in sites.items()
     )
@@ -127,7 +119,10 @@ def review_group(compounds: list[dict], group: StructureGroup) -> GroupReview:
         rows.append((compound["patent_id"], str(compound["original_id"]), *atom_values, *fragment_values))
         if group_reconstructs(mol, match, row["components"]):
             verified.append(compound["patent_id"])
+    started = perf_counter()
     image = _draw_reference(mols[0], core_data["chosen"][0]["match"], locations, sites)
+    if timings is not None:
+        timings["review_image_s"] = perf_counter() - started
     return GroupReview(
         group, core.GetNumAtoms(), core.GetNumBonds(), Chem.MolToSmarts(core),
         tuple(columns), tuple(rows), tuple(verified), positions, len(core_data["ambiguities"]), image,
@@ -240,6 +235,12 @@ def group_markush(compounds, core_smarts=""):
 class GroupedMarkush:
     formulas: tuple[dict, ...]
     formula_images: tuple[bytes, ...]
+    records: tuple["MarkushFormulaRecord", ...] = ()
+
+    def confirmed(self, approved: bool):
+        from dataclasses import replace
+        return replace(self, records=tuple(replace(record, user_confirmed=approved and record.verified)
+                                           for record in self.records))
 
     def model_data(self, variant: str) -> dict:
         if variant != "narrow":
@@ -254,27 +255,7 @@ class GroupedMarkush:
 
 
 def _assemble(scaffold, molecule, match, variable_atoms, groups):
-    structure = Chem.RWMol(scaffold)
-    for index in variable_atoms:
-        structure.ReplaceAtom(index, molecule.GetAtomWithIdx(match[index]))
-    for smiles in chain.from_iterable(groups):
-        fragment = Chem.MolFromSmiles(smiles, sanitize=False)
-        if fragment is None:
-            raise ValueError(f"Фрагмент {smiles} не удалось прочитать.")
-        offset = structure.GetNumAtoms()
-        structure.InsertMol(fragment)
-        dummies = []
-        for atom in fragment.GetAtoms():
-            if atom.GetAtomicNum() == 0:
-                bond = atom.GetBonds()[0]
-                structure.AddBond(atom.GetAtomMapNum() - 1,
-                                  offset + bond.GetOtherAtomIdx(atom.GetIdx()), bond.GetBondType())
-                dummies.append(offset + atom.GetIdx())
-        for index in reversed(dummies):
-            structure.RemoveAtom(index)
-    result = structure.GetMol()
-    Chem.SanitizeMol(result)
-    return Chem.MolToSmiles(result)
+    return assemble_from_labeled_fragments(scaffold, molecule, match, variable_atoms, groups)
 
 
 def _draw_formula(scaffold, variable_atoms, sites):
@@ -296,30 +277,61 @@ def _draw_formula(scaffold, variable_atoms, sites):
     return drawer.GetDrawingText()
 
 
-def grouped_markush(compounds, groups, selected_group=None):
+def _roman_number(number):
+    parts = []
+    for value, symbol in ((1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+                          (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+                          (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")):
+        count, number = divmod(number, value)
+        parts.append(symbol * count)
+    return "".join(parts)
+
+
+@dataclass(frozen=True)
+class MarkushFormulaRecord:
+    identifier: str
+    name: str
+    kind: str
+    group_name: str
+    compound_ids: tuple[str, ...]
+    core_smarts: str
+    variable_atoms: tuple[tuple[str, int, tuple[str, ...]], ...]
+    substituents: tuple[tuple[str, tuple[int, ...], tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...]], ...]
+    observations: tuple[tuple[str, tuple[tuple[str, object], ...]], ...]
+    image: bytes
+    reconstructed: tuple[str, ...]
+    limitations: tuple[str, ...]
+    verified: bool = True
+    user_confirmed: bool = False
+
+
+def grouped_markush(compounds, groups, selected_group=None, *, formula_kind="group",
+                    analyses=None, mcs_timeout=MCS_TIMEOUT, timings=None):
     """Build the numbered X/R formulas and verify each assignment against the SDF."""
     by_id = {compound["patent_id"]: compound for compound in compounds}
-    formulas, images = [], []
-    for group, number in zip(groups, ("I", "II", "III"), strict=True):
+    formulas, images, records = [], [], []
+    for formula_index, group in enumerate(groups, 1):
+        number = _roman_number(formula_index)
         if selected_group is not None and group.name != selected_group:
             continue
         if any(identifier not in by_id for identifier in group.members):
             raise ValueError(f"{group.name}: отсутствует проверенная структура.")
         molecules = [Chem.MolFromSmiles(by_id[identifier]["smiles"]) for identifier in group.members]
-        data = analyse_group(molecules, list(group.members), list(range(len(molecules))))
+        data = (analyses or {}).get(group.members)
+        if data is None:
+            data = analyse_group(molecules, list(group.members), list(range(len(molecules))),
+                                 mcs_timeout=mcs_timeout, timings=timings)
         variable_atoms = data["variable_labels"]
-        sites = {key: f"R{i}" for i, key in enumerate(sorted(data["substituents"]), 1)}
+        sites = data["substituent_labels"]
         first = molecules[0]
         first_match = data["chosen"][0]["match"]
-        scaffold = Chem.RWMol()
-        for index in first_match:
-            scaffold.AddAtom(Chem.Atom(first.GetAtomWithIdx(index)))
-        for bond in data["core"].GetBonds():
-            a, b = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
-            actual = first.GetBondBetweenAtoms(first_match[a], first_match[b])
-            scaffold.AddBond(a, b, actual.GetBondType())
-            scaffold.GetBondBetweenAtoms(a, b).SetIsAromatic(actual.GetIsAromatic())
+        scaffold = scaffold_from_match(first, data["core"], first_match)
+        try:
+            display_scaffold = scaffold_from_match(first, data["core"], first_match, kekule=True)
+        except ValueError as error:
+            raise ValueError(f"{group.name}: no chemically valid Kekule drawing for this scaffold.") from error
         rows = []
+        reconstruct_started = perf_counter()
         for identifier, molecule, mapping in zip(group.members, molecules, data["chosen"], strict=True):
             match = mapping["match"]
             fragments = {key: [] for key in sites}
@@ -333,12 +345,50 @@ def grouped_markush(compounds, groups, selected_group=None):
                 charge_label = f", charge {charge:+d}" if charge else ""
                 values.append(f"{'aromatic ' if aromatic else ''}{symbol} ({hydrogens} H{charge_label})")
             rows.append((identifier, *values, *(" + ".join(sorted(items)) or "absent" for items in fragments.values())))
+        if timings is not None:
+            timings["reconstruction_s"] = perf_counter() - reconstruct_started
+        formula_name = f"Formula ({number})"
         formulas.append({
-            "name": f"Formula ({number})", "positions": (*variable_atoms.values(), *sites.values()),
+            "name": formula_name, "positions": (*variable_atoms.values(), *sites.values()),
             "attachments": {label: tuple(index + 1 for index in indices) for indices, label in sites.items()},
             "rows": tuple(rows),
         })
-        images.append(_draw_formula(scaffold, variable_atoms, sites))
+        image_started = perf_counter()
+        picture = _draw_formula(display_scaffold, variable_atoms, sites)
+        if timings is not None:
+            timings["formula_image_s"] = perf_counter() - image_started
+        images.append(picture)
+        variable = tuple((label, position + 1,
+                          tuple(sorted({signature[0] for signature in data["variable_positions"][position]})))
+                         for position, label in variable_atoms.items())
+        substituents = []
+        for site, label in sites.items():
+            variants = []
+            for smiles, member_indices in data["substituents"][site].items():
+                bond_types = tuple(sorted({str(edge[2]) for member_index in member_indices
+                                           for component in data["chosen"][member_index]["components"]
+                                           if component["sites"] == site and
+                                           fragment_smiles_with_attachment_labels(
+                                               molecules[member_index], component,
+                                               data["chosen"][member_index]["match"]) == smiles
+                                           for edge in component["edges"]}))
+                variants.append((smiles, describe_substituent_fragment(smiles),
+                                 tuple(group.members[index] for index in member_indices), bond_types))
+            substituents.append((label, tuple(index + 1 for index in site), tuple(variants)))
+        observations = tuple((member, tuple(assignment.items()))
+                             for member, assignment in data["observed_assignments"])
+        identifier = sha256(repr((formula_kind, group.members, Chem.MolToSmarts(data["core"]), observations))
+                            .encode("utf-8")).hexdigest()[:16]
+        safe_group_name = ("General formula" if formula_kind == "general" else
+                           "Additional subfamily" if formula_kind == "additional" else
+                           f"Structural group {formula_index}")
+        records.append(MarkushFormulaRecord(
+            identifier, formula_name, formula_kind, safe_group_name, tuple(group.members),
+            Chem.MolToSmarts(data["core"]), variable, tuple(substituents), observations,
+            picture, tuple(row[0] for row in rows),
+            tuple(f"Multiple scaffold mappings: {len(data['ambiguities'])} compound(s)."
+                  for _ in [0] if data["ambiguities"]),
+        ))
     if not formulas:
         raise ValueError("Выбранная структурная группа отсутствует.")
-    return GroupedMarkush(tuple(formulas), tuple(images))
+    return GroupedMarkush(tuple(formulas), tuple(images), tuple(records))

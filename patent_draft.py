@@ -818,6 +818,10 @@ def start_draft(compounds, synthesis, biology, markush_evidence, patent_data: Pa
             excluded_synthesis=conflicts,
         )
     scope_data = patent_data.markush_evidence or markush_evidence
+    records = tuple(getattr(patent_data.markush, "records", ()))
+    if records:
+        from patent_formula_integration import confirmed_records, description, claims, summary
+        records = confirmed_records(patent_data.markush, patent_data.compounds)
     scope = json.dumps(scope_data, ensure_ascii=False, indent=2)
     markush_text = render_markush_patent_text(patent_data)
     compound_list = _compound_context(patent_data)
@@ -834,11 +838,14 @@ def start_draft(compounds, synthesis, biology, markush_evidence, patent_data: Pa
     context = "\n\n".join(
         part for part in (f"The biological target is {targets}.", activity_context, biology_context) if part
     )
-    grouped_summary = grouped_structure_summary(scope_data)
+    grouped_summary = summary(records) if records else grouped_structure_summary(scope_data)
     claim_evidence = scope_data if patent_data.include_claim_subfamilies else {
         **scope_data, "structural_subfamilies": (),
     }
-    structural_claims = build_structural_claims_text(claim_evidence) if patent_data.markush is not None else ""
+    structural_claims = (claims(records) if records else
+                         build_structural_claims_text(claim_evidence) if patent_data.markush is not None else "")
+    if records:
+        markush_text = description(records)
     directions = patent_data.drafting_instructions.strip()
     claim_directions = patent_data.claim_instructions.strip()
     examples = tuple(_example_tasks(patent_data, concise=concise))

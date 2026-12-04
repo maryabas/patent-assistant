@@ -10,7 +10,8 @@ from time import perf_counter
 import pandas as pd
 import streamlit as st
 
-from chem_review import group_markush, group_report_html, propose_groups, review_group
+from markush_formula_ui import render_formula_selection
+from markush_group_ui import render_group_editor
 from llm_service import YandexQwenService, YandexServiceError
 from patent_docx import draw_scaffold
 from patent_draft import SECTION_ORDER, start_draft
@@ -149,6 +150,10 @@ with st.container(border=True):
                                          help="Предел относится к соединениям. Число документов от него не зависит.")
         review_only = st.checkbox("Только локальная сверка")
         use_cache = st.checkbox("Сохранять проверенные переводы локально", value=True)
+        chemical_cache_enabled = st.checkbox(
+            "Сохранять проверенные химические расчёты локально", value=True,
+            help="Для восстановления после перезапуска укажите название проекта. "
+                 "Структуры и рисунки хранятся только в локальном кэше этого компьютера.")
         parallel_requests = st.selectbox("Одновременных запросов перевода", (1, 2, 4), index=1)
         translation_batch_chars = st.selectbox("Размер пакета перевода, символов", (1200, 1600, 2400, 5000), index=2)
         max_translation_requests = st.number_input("Предел запросов перевода за один запуск", 1, 300, 80)
@@ -164,14 +169,22 @@ requirement_files = [requirement] if requirement else []
 upload_groups = (sdf_files, result_files, synthesis_files, biology_files, analytical_files, method_files, requirement_files)
 input_signature = tuple(tuple(sorted((f.name, sha256(f.getvalue()).digest()) for f in files))
                         for files in upload_groups) + (compound_limit, review_only, project_name)
-if st.session_state.get("input_signature") != input_signature:
+previous_input_signature = st.session_state.get("input_signature")
+if previous_input_signature != input_signature:
     st.session_state["input_signature"] = input_signature
     dependent = {"inputs", "synthesis_schemes", "source_review", "extended_intake", "source_downloads",
-                 "markush_report", "draft_run", "run_scope", "patent_data", "validation",
-                 "structure_groups", "group_reviews", "preparation_error", "working_signature",
-                 "group_scope", "markush_core", "scope_variant"}
+                 "draft_run", "run_scope", "patent_data", "validation",
+                 "preparation_error", "working_signature"}
+    chemistry_changed = (previous_input_signature is None or
+                         previous_input_signature[0] != input_signature[0] or
+                         previous_input_signature[-1] != project_name)
+    if chemistry_changed:
+        dependent.update({"markush_report", "structure_groups", "group_reviews", "structure_group_state",
+                          "group_project_signature", "group_formula_results", "confirmed_markush_formulas",
+                          "chemical_diagnostics", "group_scope", "markush_core", "scope_variant"})
     for key in list(st.session_state):
-        if key in dependent or key.startswith(("approve_", "draft_edit_", "project_")):
+        if key in dependent or key.startswith(("draft_edit_", "project_")) or (
+                chemistry_changed and key.startswith("approve_")):
             st.session_state.pop(key, None)
 
 if check_files:
@@ -219,84 +232,33 @@ if st.session_state.get("working_signature") != working_signature:
         st.session_state.pop(key, None)
 
 st.divider()
-st.subheader("Структурные группы")
-if st.button("Сгруппировать соединения"):
-    started = perf_counter()
-    with st.spinner("Сравниваю загруженные структуры…"):
-        st.session_state["structure_groups"] = propose_groups(compounds, use_reference=False)
-    record_time("Химическая группировка", perf_counter() - started)
-    st.session_state.pop("group_reviews", None)
-
-default_scope = "Весь набор"
-group_scope = default_scope
-group_members = None
-if "structure_groups" in st.session_state:
-    group_method, group_records = st.session_state["structure_groups"]
-    st.caption(group_method)
-    st.dataframe(pd.DataFrame([
-        {"Группа": group.name, "Соединений": len(group.members), "Номера": ", ".join(group.members)}
-        for group in group_records
-    ]), hide_index=True)
-    by_name = {group.name: group for group in group_records}
-    if st.button("Проверить каркасы всех групп"):
-        results, errors = [], []
-        with st.spinner("Сопоставляю молекулы с каркасами и проверяю обратную сборку…"):
-            for group in group_records:
-                try:
-                    results.append(review_group(compounds, group))
-                except (ValueError, RuntimeError) as error:
-                    errors.append(f"{group.name}: {error}")
-        st.session_state["group_reviews"] = (results, errors)
-    if "group_reviews" in st.session_state:
-        reviews, group_errors = st.session_state["group_reviews"]
-        for error in group_errors:
-            st.warning(error)
-        if reviews:
-            st.caption("X — переменный атом внутри каркаса. R — внешний фрагмент. "
-                       "Отчёт показывает только сочетания из исходных структур.")
-            for review in reviews:
-                with st.expander(f"{review.group.name} · обратная сборка "
-                                 f"{len(review.reconstructed)}/{len(review.rows)}"):
-                    st.image(review.image, caption="Первая молекула группы. Подсветка показывает общий каркас.")
-                    notes = ", ".join(f"{label} → {index}" for label, index in review.positions)
-                    st.caption(f"Позиции каркаса: {notes or 'переменные позиции не выделены'}")
-                    st.dataframe(pd.DataFrame(review.rows, columns=review.columns), hide_index=True)
-                    if review.ambiguity:
-                        st.caption(f"Несколько соответствий каркасу найдено для {review.ambiguity} соединений.")
-            st.download_button("Скачать отчёт по структурным группам",
-                               group_report_html(group_method, reviews, group_errors).encode("utf-8"),
-                               file_name="structural-groups.html", mime="text/html")
-    group_scope = st.selectbox("Соединения для патентного черновика", (default_scope, *by_name), key="group_scope")
-    if group_scope in by_name:
-        group_members = set(by_name[group_scope].members)
-
-st.subheader("Формула Маркуша для заявки")
-core = st.text_input("SMARTS каркаса (необязательно)", key="markush_core",
-                     help="Если оставить пустым, RDKit предложит общую подструктуру.")
-markush_signature = (core, group_scope, tuple(sorted(group_members or ())), config.show_source_ids)
-existing_markush = st.session_state.get("markush_report")
-if existing_markush and existing_markush[0] != markush_signature:
-    for old_state in ("markush_report", "draft_run", "run_scope", "patent_data", "validation"):
-        st.session_state.pop(old_state, None)
-    for section in SECTION_ORDER:
-        st.session_state.pop(f"draft_edit_{section}", None)
-
-if st.button("Рассчитать варианты Маркуша"):
-    st.session_state.pop('markush_report', None)
-    try:
-        started = perf_counter()
-        with st.spinner("Проверка каркаса по исходным структурам…"):
-            reviewed = [row for row in compounds if group_members is None or row["patent_id"] in group_members]
-            if len(reviewed) == 1:
-                calculated, fallback = FixedStructureReport(reviewed[0]["patent_id"], reviewed[0]["smiles"]), False
-            elif group_members is None:
-                calculated, fallback = analyse_markush(reviewed, core), False
-            else:
-                calculated, fallback = group_markush(reviewed, core)
-            st.session_state["markush_report"] = (markush_signature, calculated, fallback)
-        record_time("Построение формулы Маркуша", perf_counter() - started)
-    except (ValueError, RuntimeError) as error:
-        st.error(f"Каркас для черновика не рассчитан. {error}")
+group_project = (project_name, tuple((item["patent_id"], item["smiles"], item.get("original_id"))
+                                     for item in compounds))
+chemical_project = stable_hash(("markush", project_name)) if project_name and chemical_cache_enabled else None
+chemical_store = None
+try:
+    if chemical_project:
+        try:
+            chemical_store = TranslationStore(default_store_path(), chemical_project)
+        except (OSError, sqlite3.Error):
+            st.warning("Локальный химический кэш недоступен; расчёт продолжается без него.")
+    group_state = render_group_editor(compounds, group_project, record_time, chemical_store)
+    formula_selection = (render_formula_selection(compounds, group_state, group_project,
+                                                 record_time, chemical_store)
+                         if group_state is not None else None)
+finally:
+    if chemical_store is not None:
+        chemical_store.close()
+markush_signature = None
+if formula_selection is not None:
+    group_scope, selected_report, markush_signature = formula_selection
+    existing_markush = st.session_state.get("markush_report")
+    if existing_markush and existing_markush[0] != markush_signature:
+        for old_state in ("markush_report", "draft_run", "run_scope", "patent_data", "validation"):
+            st.session_state.pop(old_state, None)
+        for section in SECTION_ORDER:
+            st.session_state.pop(f"draft_edit_{section}", None)
+    st.session_state["markush_report"] = (markush_signature, selected_report, False)
 
 if 'markush_report' in st.session_state and st.session_state['markush_report'][0] == markush_signature:
     _, report, used_fixed_scaffold = st.session_state["markush_report"]
@@ -308,11 +270,6 @@ if 'markush_report' in st.session_state and st.session_state['markush_report'][0
         st.caption("Formula (I) показывает структуру выбранного соединения.")
         scope_variant = "narrow"
     elif hasattr(report, "formulas"):
-        for formula, image in zip(report.formulas, report.formula_images, strict=True):
-            with st.expander(f"{formula['name']} · {len(formula['rows'])} соединений", expanded=True):
-                st.image(image)
-                st.dataframe(pd.DataFrame(formula["rows"], columns=["Соединение", *formula["positions"]]),
-                             hide_index=True)
         st.caption("Обратная сборка совпала с SDF для всех строк. В Claims используются целые строки сочетаний.")
         scope_variant = "narrow"
     else:
@@ -340,14 +297,31 @@ if 'markush_report' in st.session_state and st.session_state['markush_report'][0
             st.dataframe(pd.DataFrame(report.excluded, columns=['Исключённая структура', 'Причина']), hide_index=True)
         variant = st.radio("Вариант для черновика", options, horizontal=True, key="scope_variant")
         scope_variant = 'narrow' if variant == 'Узкий' else 'expanded'
-    approval_key = 'approve_' + sha256(repr((input_signature, markush_signature, scope_variant)).encode()).hexdigest()
-    approved = st.checkbox("Подтверждаю каркас, позиции и охват для черновика", key=approval_key)
+    approval_key = 'approve_' + sha256(repr((group_project, markush_signature, scope_variant)).encode()).hexdigest()
+    verified_coverage = (not hasattr(report, "records") or
+                         {member for record in report.records for member in record.compound_ids} ==
+                         {item["patent_id"] for item in compounds})
+    if not verified_coverage:
+        st.error("Не все исходные соединения охвачены проверенными формулами. "
+                 "Исправьте проблемную группу или измените время поиска MCS и повторите расчёт.")
+    approved_choice = st.checkbox("Подтверждаю каркас, позиции и охват для черновика", key=approval_key,
+                                  disabled=not verified_coverage)
+    approved = verified_coverage and approved_choice
+    if not approved:
+        for key in ("draft_run", "run_scope"):
+            st.session_state.pop(key, None)
+    if hasattr(report, "confirmed"):
+        report = report.confirmed(approved)
+        if approved:
+            st.session_state["confirmed_markush_formulas"] = report.records
+        else:
+            st.session_state.pop("confirmed_markush_formulas", None)
     scope = report.model_data(scope_variant)
     run_signature = (markush_signature, scope_variant, config, prior_art,
                      translation_model_choice if confirm_translation_model else "", request_timeout)
     started = perf_counter()
     patent_data = (draft_data(working, config, presentation, guard, report, scope_variant, prior_art)
-                   if presentation is not None else None)
+                   if presentation is not None and approved else None)
     if patent_data:
         record_time("Подготовка данных заявки", perf_counter() - started)
     started = perf_counter()
@@ -370,6 +344,10 @@ if 'markush_report' in st.session_state and st.session_state['markush_report'][0
             temporary_store = TranslationStore(default_store_path(), project_identity)
             temporary_store.clear_project()
             temporary_store.close()
+            if project_name:
+                chemistry_store = TranslationStore(default_store_path(), stable_hash(("markush", project_name)))
+                chemistry_store.clear_project()
+                chemistry_store.close()
             if run:
                 run.translation_memory.clear()
             st.success("Локальный кэш проекта очищен. Уже сохранённые разделы текущей вкладки оставлены.")
@@ -407,7 +385,7 @@ if 'markush_report' in st.session_state and st.session_state['markush_report'][0
                             status.update(label="Локальный кэш недоступен; генерация продолжается")
                         if store is not None:
                             checkpoint_base = stable_hash((
-                                scope, config, patent_data.activity_table,
+                                project_identity, config, patent_data.activity_table,
                                 patent_data.control_activity,
                                 getattr(service, "model_uri", type(service).__qualname__),
                                 getattr(service, "translation_model_name", None),

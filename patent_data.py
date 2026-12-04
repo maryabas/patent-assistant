@@ -692,6 +692,10 @@ def render_markush_patent_text(data: PatentData) -> str:
     groups, including the source SMILES definitions, are listed so that the
     Detailed Description always defines every variable position explicitly.
     """
+    records = tuple(getattr(data.markush, "records", ()))
+    if records:
+        from patent_formula_integration import description
+        return description(records)
     evidence = data.markush_evidence or {}
     if evidence.get("single_structure"):
         return f"Formula (I) depicts the verified structure of {evidence['single_structure']}."

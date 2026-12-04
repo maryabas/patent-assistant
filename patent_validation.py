@@ -26,6 +26,15 @@ def build_validation(data: PatentData, sections: dict[str, str] | None = None, *
     _, table_rows = data.activity_table
 
     issues.extend(_validate_data(data, in_scope, measurements))
+    records = tuple(getattr(data.markush, "records", ()))
+    if records:
+        from patent_formula_integration import confirmed_records, validate_references
+        try:
+            confirmed_records(data.markush, data.compounds)
+            if sections and complete:
+                validate_references(records, sections)
+        except ValueError as error:
+            issues.append(_issue("error", "markush_inconsistency", str(error)))
     if sections:
         issues.extend(_validate_sections(data, sections))
 

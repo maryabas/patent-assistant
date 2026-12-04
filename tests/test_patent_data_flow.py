@@ -385,7 +385,7 @@ def test_actual_source_analytical_values_survive_in_examples():
     records = DataParser.parse_tabular(XLSX.read_bytes(), XLSX.name)
     compounds = PatentWorkflow.unify_compounds(structures, records)
     activity = PatentWorkflow.build_activity_table(compounds)
-    report = grouped_markush(compounds, propose_groups(compounds)[1])
+    report = grouped_markush(compounds, propose_groups(compounds)[1]).confirmed(True)
     synthesis, schemes = DataParser.parse_synthesis(SYNTH_NOTE.read_bytes(), SYNTH_NOTE.name)
     data = build_patent_data(
         compounds, activity, synthesis, "", markush_report=report, records_count=len(records),
@@ -418,10 +418,12 @@ def test_actual_source_analytical_values_survive_in_examples():
     output = BytesIO()
     PatentWorkflow.export_to_docx(sections, output, patent_data=data, activity_table=run.translated_table)
     doc = Document(BytesIO(output.getvalue()))
-    assert len(doc.inline_shapes) == 80
+    # Each formula appears in the description and its editable summary table;
+    # the leading formula is also pictured in the Summary.
+    assert len(doc.inline_shapes) == len(compounds) + len(schemes) + 2 * len(report.formula_images) + 1
     assert [p.text for p in doc.paragraphs if p.text.startswith("Scheme ")] == [s.caption for s in schemes]
     assert not any(CYRILLIC.search(text) for text in doc.element.body.xpath(".//w:t/text()"))
-    assert len(doc.tables[-1].rows) == 16
+    assert any(len(table.rows) == 16 for table in doc.tables)
     assert docx_to_pdf(output.getvalue()).startswith(b"%PDF-")
 
 

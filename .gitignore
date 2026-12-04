@@ -10,6 +10,7 @@ __pycache__/
 *.log
 .patent_state/
 .pytest_tmp/
+output/pdf/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm

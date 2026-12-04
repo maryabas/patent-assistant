@@ -149,7 +149,9 @@ def test_incomplete_draft_without_error_can_resume_from_next_section(monkeypatch
     app.run()
     next(b for b in app.button if b.label == "Проверить файлы").click().run()
     next(c for c in app.checkbox if c.label.startswith("Подтверждаю правила раскрытия")).check().run()
-    next(b for b in app.button if b.label == "Рассчитать варианты Маркуша").click().run()
+    next(c for c in app.checkbox if c.label == "Сохранять проверенные переводы локально").uncheck().run()
+    next(b for b in app.button if b.label == "Предложить распределение").click().run()
+    next(b for b in app.button if b.label == "Рассчитать и проверить формулы").click().run()
     next(c for c in app.checkbox if c.label.startswith("Подтверждаю каркас")).check().run()
     app.button(key="run_patent_generation").click().run()
     app.run()
@@ -167,7 +169,9 @@ def test_incomplete_draft_without_error_can_resume_from_next_section(monkeypatch
     assert not app.exception
     assert tuple(app.session_state["draft_run"].sections()) == SECTION_ORDER
     assert app.session_state["draft_run"].complete
-    assert calls == ["FRONT MATTER", "DETAILED DESCRIPTION", "SUMMARY"]
+    # The verified grouped formula supplies structural sections locally; the
+    # interrupted example still resumes, and front matter is requested once.
+    assert calls == ["FRONT MATTER"]
 
 
 @pytest.mark.parametrize("size", [1, 15, 32, 50])
@@ -252,19 +256,22 @@ def test_switch_projects_clears_review_disclosure_approval_and_draft(monkeypatch
     set_upload("Записка руководителя проекта", note("first.docx", "Instructions", "Include internal IDs."))
     check_files()
     assert next(c for c in app.checkbox if c.label == "Показывать исходные идентификаторы в заявке").value
-    next(b for b in app.button if b.label == "Рассчитать варианты Маркуша").click().run()
+    next(b for b in app.button if b.label == "Предложить распределение").click().run()
+    next(b for b in app.button if b.label == "Рассчитать и проверить формулы").click().run()
     approval = next(c for c in app.checkbox if c.label.startswith("Подтверждаю каркас"))
     approval.check().run()
     app.session_state["source_downloads"] = (b"old docx", b"old pdf")
     app.session_state["draft_run"] = "previous project"
     app.session_state["structure_groups"] = "previous group"
+    app.session_state["structure_group_state"] = "previous group state"
 
     set_upload("Химические структуры", sdf("second.sdf", [("B-01", "CCCl"), ("B-02", "CCBr")]))
     set_upload("Экспериментальные результаты", None)
     set_upload("Записка руководителя проекта", None)
     app.run()
     assert not app.exception and "source_review" not in app.session_state
-    for key in ("draft_run", "source_downloads", "structure_groups", "markush_report", approval.key):
+    for key in ("draft_run", "source_downloads", "structure_groups", "structure_group_state",
+                "markush_report", approval.key):
         assert key not in app.session_state
     check_files()
     assert [c.source_id for c in app.session_state["source_review"].compounds] == ["B-01", "B-02"]
@@ -418,3 +425,34 @@ def test_formulas_errors_and_unlabeled_cells_are_kept_with_coordinates():
     assert {issue.code for issue in data.validation.issues} == {
         "uncached_formula", "excel_error", "unclassified_table_cell",
     }
+
+
+def test_group_edit_invalidates_formula_approval_in_streamlit():
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=20).run()
+    if not hasattr(app, "file_uploader"):
+        pytest.skip("This Streamlit version cannot simulate file uploads")
+    upload = sdf("group-edit.sdf", [("A-1", "CCO"), ("A-2", "CCO")])
+    next(w for w in app.file_uploader if w.label == "Химические структуры").set_value(
+        (upload.name, upload.content, "application/octet-stream"))
+    app.run()
+    next(b for b in app.button if b.label == "Проверить файлы").click().run()
+    next(b for b in app.button if b.label == "Предложить распределение").click().run()
+    next(b for b in app.button if b.label == "Рассчитать и проверить формулы").click().run()
+    assert "markush_report" in app.session_state
+    approval = next(c for c in app.checkbox if c.label.startswith("Подтверждаю каркас"))
+    approval.check().run()
+    assert next(c for c in app.checkbox if c.label.startswith("Подтверждаю каркас")).value
+
+    next(w for w in app.text_input if w.label == "Название новой группы").set_value("Вторая").run()
+    next(b for b in app.button if b.label == "Создать группу").click().run()
+    assert "markush_report" not in app.session_state
+    assert "group_formula_results" not in app.session_state
+    assert not any(c.label.startswith("Подтверждаю каркас") for c in app.checkbox)
+    next(w for w in app.multiselect if w.label == "Соединения для переноса").set_value(["Compound 1"]).run()
+    next(w for w in app.selectbox if w.label == "Группа назначения").set_value("Вторая").run()
+    next(b for b in app.button if b.label == "Перенести соединения").click().run()
+    app.session_state["structure_group_state"].validate()
+    next(b for b in app.button if b.label == "Рассчитать и проверить формулы").click().run()
+    assert not next(c for c in app.checkbox if c.label.startswith("Подтверждаю каркас")).value

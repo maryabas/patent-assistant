@@ -10,6 +10,7 @@ from threading import RLock
 
 
 STORE_VERSION = 1
+CHEM_STORE_VERSION = 1
 
 
 def default_store_path() -> Path:
@@ -43,9 +44,14 @@ class TranslationStore:
             self._conn.execute("CREATE TABLE IF NOT EXISTS checkpoints ("
                                "project TEXT NOT NULL, signature TEXT NOT NULL, payload TEXT NOT NULL, "
                                "PRIMARY KEY(project, signature))")
+            self._conn.execute("CREATE TABLE IF NOT EXISTS chemical_results ("
+                               "project TEXT NOT NULL, cache_key TEXT NOT NULL, payload TEXT NOT NULL, "
+                               "PRIMARY KEY(project, cache_key))")
         self.hits = 0
         self.misses = 0
         self.writes = 0
+        self.chemical_hits = 0
+        self.chemical_misses = 0
 
     def _key(self, source: str, context: object) -> str:
         return stable_hash((STORE_VERSION, source, context))
@@ -95,6 +101,46 @@ class TranslationStore:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM translations WHERE project=?", (self.project,))
             self._conn.execute("DELETE FROM checkpoints WHERE project=?", (self.project,))
+            self._conn.execute("DELETE FROM chemical_results WHERE project=?", (self.project,))
+
+    def get_chemical(self, key: object) -> object | None:
+        digest = stable_hash((CHEM_STORE_VERSION, key))
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT payload FROM chemical_results WHERE project=? AND cache_key=?",
+                    (self.project, digest),
+                ).fetchone()
+        except sqlite3.Error:
+            self.chemical_misses += 1
+            return None
+        if row is None:
+            self.chemical_misses += 1
+            return None
+        try:
+            envelope = json.loads(row[0])
+            payload = envelope["data"]
+            canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            if (envelope.get("version") != CHEM_STORE_VERSION or
+                    envelope.get("checksum") != sha256(canonical.encode("utf-8")).hexdigest()):
+                raise ValueError("Invalid chemical cache checksum")
+        except (TypeError, ValueError, KeyError):
+            self.chemical_misses += 1
+            return None
+        self.chemical_hits += 1
+        return payload
+
+    def put_chemical(self, key: object, payload: object) -> None:
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        envelope = {"version": CHEM_STORE_VERSION,
+                    "checksum": sha256(canonical.encode("utf-8")).hexdigest(), "data": payload}
+        digest = stable_hash((CHEM_STORE_VERSION, key))
+        try:
+            with self._lock, self._conn:
+                self._conn.execute("INSERT OR REPLACE INTO chemical_results VALUES (?, ?, ?)",
+                                   (self.project, digest, json.dumps(envelope, ensure_ascii=False)))
+        except sqlite3.Error:
+            return
 
     def close(self) -> None:
         with self._lock:

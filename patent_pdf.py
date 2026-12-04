@@ -90,9 +90,22 @@ def docx_to_pdf(docx_data: bytes) -> bytes:
         elif element.tag == qn("w:tbl"):
             table = Table(element, word)
             header = table.rows[0]._tr.xpath("./w:trPr/w:tblHeader") if table.rows else []
-            data = [[[paragraph(block) for block in cell.paragraphs] for cell in row.cells] for row in table.rows]
+            widths = [column.width.pt for column in table.columns]
+            def cell_content(cell, column_width):
+                blocks = []
+                for block in cell.paragraphs:
+                    images = block._p.xpath(".//wp:inline")
+                    if images and not block.text.strip():
+                        for inline in images:
+                            picture = _inline_image(inline, word, column_width - 12)
+                            if picture is not None:
+                                blocks.append(picture)
+                    else:
+                        blocks.append(paragraph(block))
+                return blocks
+            data = [[cell_content(cell, widths[index]) for index, cell in enumerate(row.cells)]
+                    for row in table.rows]
             if data and data[0]:
-                widths = [column.width.pt for column in table.columns]
                 scale = (pdf.width - 12) / sum(widths)
                 rows = LongTable(data, colWidths=[width * scale for width in widths], repeatRows=bool(header))
                 rows.spaceAfter = 6

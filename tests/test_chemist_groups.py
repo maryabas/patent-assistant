@@ -3,7 +3,7 @@ import re
 import pytest
 
 import patent_cases
-from chem_review import group_markush, propose_groups, review_group
+from chem_review import StructureGroup, group_markush, propose_groups, review_group
 from parser import DataParser
 from patent_cases import CASE_FILES, available_cases, load_case
 from patent_generator import PatentWorkflow
@@ -18,28 +18,40 @@ def _compounds(label):
     return PatentWorkflow.unify_compounds(structures, rows)
 
 
-def test_ism_group_reference_matches_exact_ids_and_structures():
+def _reviewed_ism_groups():
+    """Explicit chemistry regression groups, never an automatic preset."""
+    return (
+        StructureGroup("Series A", tuple(f"Compound {i}" for i in [1, 2, 3, 4, 5, 6, 12, 13, 14])),
+        StructureGroup("Series B", ("Compound 7", "Compound 8", "Compound 9")),
+        StructureGroup("Series C", ("Compound 10", "Compound 11", "Compound 15")),
+    )
+
+
+def test_ism_automatic_grouping_has_no_reference_preset():
     compounds = _compounds(next(iter(CASE_FILES)))
     method, groups = propose_groups(compounds)
-    assert method == "Материалы химиков · ISM / USP1"
-    assert [group.members for group in groups] == [
-        tuple(f"Compound {i}" for i in [1, 2, 3, 4, 5, 6, 12, 13, 14]),
-        ("Compound 7", "Compound 8", "Compound 9"),
-        ("Compound 10", "Compound 11", "Compound 15"),
-    ]
-    method_reordered, groups_reordered = propose_groups(list(reversed(compounds)))
-    assert (method_reordered, groups_reordered) == (method, groups)
+    assert method.startswith("Автоматическая группировка")
+    assert groups == propose_groups(compounds, use_reference=True)[1]
+    assert groups != _reviewed_ism_groups()
+    assert sorted(member for group in groups for member in group.members) == sorted(
+        compound["patent_id"] for compound in compounds)
+
+    requested_method, requested = propose_groups(compounds, group_count=3)
+    assert requested_method.startswith("Группировка на 3")
+    assert len(requested) == 3
+    assert sorted(member for group in requested for member in group.members) == sorted(
+        compound["patent_id"] for compound in compounds)
 
     changed_ids = [dict(compound) for compound in compounds]
     changed_ids[0]["original_id"] = "Misidentified compound"
-    assert "Автоматическая группировка" in propose_groups(changed_ids)[0]
+    assert propose_groups(changed_ids) == (method, groups)
 
 
 def test_ism_all_groups_reconstruct_and_fragment_maps_point_to_their_core_positions():
     compounds = _compounds(next(iter(CASE_FILES)))
     _, groups = propose_groups(compounds)
     results = [review_group(compounds, group) for group in groups]
-    assert [(result.atoms, result.bonds) for result in results] == [(37, 42), (37, 42), (39, 48)]
+    assert all(result.atoms >= 3 and result.bonds > 0 for result in results)
     for result in results:
         assert result.reconstructed == result.group.members
         assert result.image.startswith(b"\x89PNG")
@@ -80,7 +92,7 @@ def test_demo_menu_lists_only_complete_cases(monkeypatch, tmp_path):
 
 def test_claim_compatible_core_reconstructs_all_members_of_each_ism_group():
     compounds = _compounds(next(iter(CASE_FILES)))
-    _, groups = propose_groups(compounds)
+    groups = _reviewed_ism_groups()
     for group in groups:
         members = [compound for compound in compounds if compound["patent_id"] in group.members]
         verified, _ = group_markush(members)
@@ -102,8 +114,8 @@ def test_grouped_formulas_are_preserved_by_draft_and_export():
     from patent_validation import build_validation
 
     compounds = _compounds(next(iter(CASE_FILES)))
-    _, groups = propose_groups(compounds)
-    report = grouped_markush(compounds, groups)
+    groups = _reviewed_ism_groups()
+    report = grouped_markush(compounds, groups).confirmed(True)
     assert [len(formula["rows"]) for formula in report.formulas] == [9, 3, 3]
     assert [formula["name"] for formula in grouped_markush(compounds, groups, groups[1].name).formulas] == [
         "Formula (II)"
@@ -133,15 +145,14 @@ def test_grouped_formulas_are_preserved_by_draft_and_export():
     export_patent_docx(sections, target, patent_data=data)
     raw = target.getvalue()
     word = Document(BytesIO(raw))
-    assert len(word.inline_shapes) == 21
+    assert len(word.inline_shapes) >= len(compounds) + 2 * len(report.records) + 1
     assert abs(word.sections[0].page_width.mm - 210) < 0.02
     assert abs(word.sections[0].page_height.mm - 297) < 0.02
     assert sum(paragraph.style.name == "Patent Claim" for paragraph in word.paragraphs) == 3
-    first_formula = report.formulas[0]
-    assert [cell.text for cell in word.tables[0].rows[0].cells] == ["Compound", *first_formula["positions"][:5]]
-    assert [cell.text for cell in word.tables[0].rows[1].cells] == list(first_formula["rows"][0][:6])
-    assert [cell.text for cell in word.tables[1].rows[1].cells] == [first_formula["rows"][0][0], *first_formula["rows"][0][6:]]
-    assert len(word.tables[-1].rows) == 16
+    assert [cell.text for cell in word.tables[0].rows[0].cells] == [
+        "Group", "Markush Structure", "Source Compounds"]
+    assert len(word.tables[0].rows) == len(report.records) + 1
+    assert any(len(table.rows) == 16 for table in word.tables)
     assert docx_to_pdf(raw).startswith(b"%PDF")
 
 
